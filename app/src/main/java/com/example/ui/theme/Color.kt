@@ -36,6 +36,11 @@ val AmoledOutline = Color(0xFF252B37)
 val AmoledGutterBg = Color(0xFF050608)
 val AmoledTerminalBg = Color(0xFF000000)
 
+// High-Contrast Sticky Terminal Input Bar Palette
+val TerminalInputBarBg = Color(0xFF1E2430)
+val TerminalInputFieldBg = Color(0xFF141923)
+val TerminalLiveText = Color(0xFFFFFFFF)
+
 // Python Syntax Highlighting Palette (One Dark Pro)
 object SyntaxColors {
     val Keyword = Color(0xFFC678DD)      // Purple: def, class, if, for, while, return, import

@@ -2,9 +2,6 @@ package com.example.ui.terminal
 
 import android.graphics.BitmapFactory
 import android.util.Base64
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -14,17 +11,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,14 +62,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -77,6 +85,10 @@ import com.example.engine.RuntimeStatus
 import com.example.model.TerminalEntry
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
+import com.example.ui.theme.TerminalInputBarBg
+import com.example.ui.theme.TerminalInputFieldBg
+import com.example.ui.theme.TerminalLiveText
+import kotlinx.coroutines.delay
 
 @Composable
 fun TerminalView(
@@ -96,21 +108,51 @@ fun TerminalView(
 ) {
     val ideColors = LocalIdeColors.current
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
     val isRunning = runtimeStatus == RuntimeStatus.RUNNING || runtimeStatus == RuntimeStatus.WAITING_INPUT
+    val isWaitingForInput = pendingInputPrompt != null
 
-    LaunchedEffect(entries.size, pendingInputPrompt) {
-        if (entries.isNotEmpty()) {
-            listState.animateScrollToItem(entries.lastIndex)
+    // Hoisted live input state mirrored both in the sticky input bar and inline after the prompt
+    var liveInputText by remember(pendingInputPrompt) { mutableStateOf("") }
+    var cursorVisible by remember { mutableStateOf(true) }
+
+    LaunchedEffect(isWaitingForInput) {
+        if (!isWaitingForInput) {
+            liveInputText = ""
+            cursorVisible = false
+            return@LaunchedEffect
+        }
+        cursorVisible = true
+        while (true) {
+            delay(530L)
+            cursorVisible = !cursorVisible
         }
     }
+
+    // Auto-scroll to bottom anchor on new output, input() start, keyboard open, and every keystroke
+    val lastEntrySignature = entries.lastOrNull()
+    LaunchedEffect(entries.size, lastEntrySignature, pendingInputPrompt, liveInputText, imeBottomPx) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) {
+            listState.scrollToItem(total - 1)
+        }
+    }
+
+    val lastIsStdout = entries.lastOrNull() is TerminalEntry.Stdout
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(ideColors.terminalBackground)
             .then(if (isOverlayMode) Modifier.statusBarsPadding() else Modifier)
-            .imePadding()
-            .then(if (isOverlayMode) Modifier.navigationBarsPadding() else Modifier)
+            .then(
+                if (isOverlayMode) {
+                    Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                } else {
+                    Modifier
+                }
+            )
     ) {
         // Terminal Header Bar
         Surface(
@@ -176,7 +218,7 @@ fun TerminalView(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (pendingInputPrompt != null) "Input" else "Running",
+                                text = if (isWaitingForInput) "Input" else "Running",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -217,7 +259,6 @@ fun TerminalView(
                     }
                 }
 
-                // Stop / Reset Runtime button
                 IconButton(
                     onClick = onStopResetRuntime,
                     modifier = Modifier.testTag("stop_reset_runtime_button")
@@ -229,7 +270,6 @@ fun TerminalView(
                     )
                 }
 
-                // Clear Terminal button
                 IconButton(
                     onClick = onClear,
                     modifier = Modifier.testTag("clear_terminal_button")
@@ -246,7 +286,7 @@ fun TerminalView(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
         // Output Stream Area
-        if (entries.isEmpty()) {
+        if (entries.isEmpty() && !isWaitingForInput) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -299,7 +339,8 @@ fun TerminalView(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(entries, key = { it.id }) { entry ->
+                    itemsIndexed(entries, key = { _, item -> item.id }) { index, entry ->
+                        val isLast = index == entries.lastIndex
                         when (entry) {
                             is TerminalEntry.Command -> {
                                 Text(
@@ -312,13 +353,44 @@ fun TerminalView(
                             }
 
                             is TerminalEntry.Stdout -> {
-                                Text(
-                                    text = entry.text,
-                                    fontFamily = CodeFontFamily,
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.48f).sp,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
+                                if (isLast && isWaitingForInput) {
+                                    // Mirror live typed characters directly inline after active prompt
+                                    Text(
+                                        text = buildAnnotatedString {
+                                            withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
+                                                append(entry.text)
+                                            }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = TerminalLiveText,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            ) {
+                                                append(liveInputText)
+                                            }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = if (cursorVisible) ideColors.runAmber else Color.Transparent,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            ) {
+                                                append("▏")
+                                            }
+                                        },
+                                        fontFamily = CodeFontFamily,
+                                        fontSize = fontSizeSp.sp,
+                                        lineHeight = (fontSizeSp * 1.48f).sp,
+                                        modifier = Modifier.testTag("terminal_live_inline_echo")
+                                    )
+                                } else {
+                                    Text(
+                                        text = entry.text,
+                                        fontFamily = CodeFontFamily,
+                                        fontSize = fontSizeSp.sp,
+                                        lineHeight = (fontSizeSp * 1.48f).sp,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
                             }
 
                             is TerminalEntry.Stderr -> {
@@ -361,19 +433,64 @@ fun TerminalView(
                             }
                         }
                     }
+
+                    // Fallback inline echo when input() has an empty prompt (no trailing Stdout entry)
+                    if (isWaitingForInput && !lastIsStdout) {
+                        item(key = "terminal_live_fallback_echo") {
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = ideColors.cyanAccent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    ) {
+                                        append("> ")
+                                    }
+                                    withStyle(
+                                        SpanStyle(
+                                            color = TerminalLiveText,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    ) {
+                                        append(liveInputText)
+                                    }
+                                    withStyle(
+                                        SpanStyle(
+                                            color = if (cursorVisible) ideColors.runAmber else Color.Transparent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    ) {
+                                        append("▏")
+                                    }
+                                },
+                                fontFamily = CodeFontFamily,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * 1.48f).sp,
+                                modifier = Modifier.testTag("terminal_live_inline_echo")
+                            )
+                        }
+                    }
+
+                    // Bottom anchor guarantees multi-line stdout scrolls all the way to the last line
+                    item(key = "terminal_bottom_anchor") {
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
                 }
             }
         }
 
-        // Inline Interactive input() Bar
-        AnimatedVisibility(
-            visible = pendingInputPrompt != null,
-            enter = expandVertically(),
-            exit = shrinkVertically()
-        ) {
+        // Always-Visible High-Contrast Sticky Input Bar directly above the Android soft keyboard
+        if (isWaitingForInput) {
             InteractiveInputBar(
                 prompt = pendingInputPrompt.orEmpty(),
-                onSubmit = onSubmitInput
+                inputValue = liveInputText,
+                onInputValueChange = { liveInputText = it },
+                onSubmit = {
+                    val toSend = liveInputText
+                    liveInputText = ""
+                    onSubmitInput(toSend)
+                }
             )
         }
     }
@@ -422,32 +539,35 @@ private fun InlineMatplotlibCard(base64Png: String) {
 @Composable
 private fun InteractiveInputBar(
     prompt: String,
-    onSubmit: (String) -> Unit
+    inputValue: String,
+    onInputValueChange: (String) -> Unit,
+    onSubmit: () -> Unit
 ) {
     val ideColors = LocalIdeColors.current
-    var inputValue by remember(prompt) { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(prompt) {
+        delay(60L)
         try {
             focusRequester.requestFocus()
+            keyboardController?.show()
         } catch (_: Exception) {
         }
     }
 
-    fun sendNow() {
-        val toSend = inputValue
-        inputValue = ""
-        onSubmit(toSend)
-    }
-
     Surface(
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 6.dp,
-        modifier = Modifier.fillMaxWidth()
+        color = TerminalInputBarBg,
+        tonalElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("terminal_sticky_input_bar")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(color = ideColors.runAmber.copy(alpha = 0.65f), thickness = 1.5.dp)
+            HorizontalDivider(
+                color = ideColors.cyanAccent.copy(alpha = 0.75f),
+                thickness = 1.5.dp
+            )
             if (prompt.isNotBlank()) {
                 Row(
                     modifier = Modifier
@@ -466,7 +586,7 @@ private fun InteractiveInputBar(
                         text = prompt.trim(),
                         fontFamily = CodeFontFamily,
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = TerminalLiveText.copy(alpha = 0.85f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -480,28 +600,50 @@ private fun InteractiveInputBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text(
+                    text = ">",
+                    fontFamily = CodeFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = ideColors.cyanAccent,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+
                 OutlinedTextField(
                     value = inputValue,
-                    onValueChange = { inputValue = it },
+                    onValueChange = onInputValueChange,
                     placeholder = {
                         Text(
                             text = stringResource(R.string.terminal_input_placeholder),
                             fontFamily = CodeFontFamily,
-                            fontSize = 13.sp
+                            fontSize = 14.sp,
+                            color = Color(0xFF9AA5B8)
                         )
                     },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = CodeFontFamily,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface
+                        fontSize = 15.sp,
+                        color = TerminalLiveText
                     ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { sendNow() }),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Send
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSend = { onSubmit() },
+                        onDone = { onSubmit() }
+                    ),
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TerminalLiveText,
+                        unfocusedTextColor = TerminalLiveText,
+                        focusedContainerColor = TerminalInputFieldBg,
+                        unfocusedContainerColor = TerminalInputFieldBg,
                         focusedBorderColor = ideColors.runAmber,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                        unfocusedBorderColor = ideColors.cyanAccent.copy(alpha = 0.55f),
                         cursorColor = ideColors.runAmber
                     ),
                     modifier = Modifier
@@ -511,7 +653,7 @@ private fun InteractiveInputBar(
                 )
 
                 FilledIconButton(
-                    onClick = { sendNow() },
+                    onClick = onSubmit,
                     colors = IconButtonDefaults.filledIconButtonColors(
                         containerColor = ideColors.runAmber,
                         contentColor = ideColors.onRunAmber

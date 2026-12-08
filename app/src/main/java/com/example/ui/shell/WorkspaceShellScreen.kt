@@ -12,18 +12,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -56,8 +59,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
@@ -77,6 +85,10 @@ import com.example.engine.RuntimeStatus
 import com.example.model.TerminalEntry
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
+import com.example.ui.theme.TerminalInputBarBg
+import com.example.ui.theme.TerminalInputFieldBg
+import com.example.ui.theme.TerminalLiveText
+import kotlinx.coroutines.delay
 
 private data class ShellQuickChip(
     val label: String,
@@ -104,9 +116,16 @@ fun WorkspaceShellScreen(
 
     val ideColors = LocalIdeColors.current
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     var inputField by remember { mutableStateOf(TextFieldValue("")) }
     var historyCursor by remember { mutableIntStateOf(-1) }
     var draftBeforeHistory by remember { mutableStateOf("") }
+    var cursorVisible by remember { mutableStateOf(true) }
+    val isWaitingForInput = pendingInputPrompt != null
 
     val quickChips = remember {
         listOf(
@@ -121,9 +140,28 @@ fun WorkspaceShellScreen(
         )
     }
 
-    LaunchedEffect(entries.size, pendingInputPrompt) {
-        if (entries.isNotEmpty()) {
-            listState.animateScrollToItem(entries.lastIndex)
+    LaunchedEffect(isWaitingForInput) {
+        if (!isWaitingForInput) {
+            cursorVisible = false
+            return@LaunchedEffect
+        }
+        cursorVisible = true
+        try {
+            focusRequester.requestFocus()
+            keyboardController?.show()
+        } catch (_: Exception) {
+        }
+        while (true) {
+            delay(530L)
+            cursorVisible = !cursorVisible
+        }
+    }
+
+    val lastEntrySignature = entries.lastOrNull()
+    LaunchedEffect(entries.size, lastEntrySignature, pendingInputPrompt, inputField.text, imeBottomPx) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) {
+            listState.scrollToItem(total - 1)
         }
     }
 
@@ -163,13 +201,14 @@ fun WorkspaceShellScreen(
         }
     }
 
+    val lastIsStdout = entries.lastOrNull() is TerminalEntry.Stdout
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ideColors.terminalBackground)
             .statusBarsPadding()
-            .imePadding()
-            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
     ) {
         // Top App Bar
         Surface(
@@ -200,10 +239,10 @@ fun WorkspaceShellScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "pycraft:$cwd",
+                        text = if (isWaitingForInput) "Waiting for input()" else "pycraft:$cwd",
                         fontFamily = CodeFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = ideColors.cyanAccent,
+                        color = if (isWaitingForInput) ideColors.runAmber else ideColors.cyanAccent,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -259,7 +298,8 @@ fun WorkspaceShellScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(entries, key = { it.id }) { entry ->
+                itemsIndexed(entries, key = { _, item -> item.id }) { index, entry ->
+                    val isLast = index == entries.lastIndex
                     when (entry) {
                         is TerminalEntry.Command -> {
                             Text(
@@ -267,7 +307,7 @@ fun WorkspaceShellScreen(
                                     withStyle(SpanStyle(color = ideColors.readyGreen, fontWeight = FontWeight.Bold)) {
                                         append(entry.prompt)
                                     }
-                                    withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
+                                    withStyle(SpanStyle(color = TerminalLiveText)) {
                                         append(entry.command)
                                     }
                                 },
@@ -278,13 +318,42 @@ fun WorkspaceShellScreen(
                         }
 
                         is TerminalEntry.Stdout -> {
-                            Text(
-                                text = entry.text.trimEnd('\n'),
-                                fontFamily = CodeFontFamily,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.45f).sp,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
+                            if (isLast && isWaitingForInput) {
+                                Text(
+                                    text = buildAnnotatedString {
+                                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
+                                            append(entry.text)
+                                        }
+                                        withStyle(
+                                            SpanStyle(
+                                                color = TerminalLiveText,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        ) {
+                                            append(inputField.text)
+                                        }
+                                        withStyle(
+                                            SpanStyle(
+                                                color = if (cursorVisible) ideColors.runAmber else Color.Transparent,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        ) {
+                                            append("▏")
+                                        }
+                                    },
+                                    fontFamily = CodeFontFamily,
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp * 1.45f).sp
+                                )
+                            } else {
+                                Text(
+                                    text = entry.text.trimEnd('\n'),
+                                    fontFamily = CodeFontFamily,
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp * 1.45f).sp,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                            }
                         }
 
                         is TerminalEntry.Stderr -> {
@@ -320,18 +389,53 @@ fun WorkspaceShellScreen(
                         }
                     }
                 }
+
+                if (isWaitingForInput && !lastIsStdout) {
+                    item(key = "shell_live_fallback_echo") {
+                        Text(
+                            text = buildAnnotatedString {
+                                withStyle(SpanStyle(color = ideColors.cyanAccent, fontWeight = FontWeight.Bold)) {
+                                    append("> ")
+                                }
+                                withStyle(SpanStyle(color = TerminalLiveText, fontWeight = FontWeight.Medium)) {
+                                    append(inputField.text)
+                                }
+                                withStyle(
+                                    SpanStyle(
+                                        color = if (cursorVisible) ideColors.runAmber else Color.Transparent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                ) {
+                                    append("▏")
+                                }
+                            },
+                            fontFamily = CodeFontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.45f).sp
+                        )
+                    }
+                }
+
+                item(key = "shell_bottom_anchor") {
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
             }
         }
 
-        // Bottom Quick-Action Chips + Command / Interactive Input Bar
+        // Bottom High-Contrast Quick-Action Chips + Command / Interactive Input Bar
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 4.dp,
+            color = TerminalInputBarBg,
+            tonalElevation = 6.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 HorizontalDivider(
-                    color = if (pendingInputPrompt != null) ideColors.runAmber.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant
+                    color = if (isWaitingForInput) {
+                        ideColors.runAmber.copy(alpha = 0.75f)
+                    } else {
+                        ideColors.cyanAccent.copy(alpha = 0.45f)
+                    },
+                    thickness = 1.5.dp
                 )
 
                 if (pendingInputPrompt != null) {
@@ -352,13 +456,12 @@ fun WorkspaceShellScreen(
                             text = pendingInputPrompt.trim().ifEmpty { "Waiting for program input..." },
                             fontFamily = CodeFontFamily,
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = TerminalLiveText.copy(alpha = 0.85f),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 } else {
-                    // Mobile quick-action chips above the keyboard
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -408,20 +511,20 @@ fun WorkspaceShellScreen(
                     }
                 }
 
-                // Command Input Row
+                // High-Contrast Command / Input Row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = if (pendingInputPrompt != null) 6.dp else 0.dp),
+                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = if (isWaitingForInput) 6.dp else 0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (pendingInputPrompt != null) ">" else "$",
+                        text = if (isWaitingForInput) ">" else "$",
                         fontFamily = CodeFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        color = if (pendingInputPrompt != null) ideColors.runAmber else ideColors.readyGreen,
+                        fontSize = 16.sp,
+                        color = if (isWaitingForInput) ideColors.cyanAccent else ideColors.readyGreen,
                         modifier = Modifier.padding(start = 4.dp)
                     )
 
@@ -431,19 +534,20 @@ fun WorkspaceShellScreen(
                         singleLine = true,
                         placeholder = {
                             Text(
-                                text = if (pendingInputPrompt != null) {
+                                text = if (isWaitingForInput) {
                                     stringResource(R.string.terminal_input_placeholder)
                                 } else {
                                     stringResource(R.string.shell_input_hint)
                                 },
                                 fontFamily = CodeFontFamily,
-                                fontSize = 12.sp
+                                fontSize = 13.sp,
+                                color = Color(0xFF9AA5B8)
                             )
                         },
                         textStyle = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = CodeFontFamily,
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurface
+                            fontSize = 15.sp,
+                            color = TerminalLiveText
                         ),
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
@@ -451,21 +555,29 @@ fun WorkspaceShellScreen(
                             keyboardType = KeyboardType.Ascii,
                             imeAction = ImeAction.Send
                         ),
-                        keyboardActions = KeyboardActions(onSend = { executeSend() }),
+                        keyboardActions = KeyboardActions(
+                            onSend = { executeSend() },
+                            onDone = { executeSend() }
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = if (pendingInputPrompt != null) ideColors.runAmber else ideColors.cyanAccent,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            focusedTextColor = TerminalLiveText,
+                            unfocusedTextColor = TerminalLiveText,
+                            focusedContainerColor = TerminalInputFieldBg,
+                            unfocusedContainerColor = TerminalInputFieldBg,
+                            focusedBorderColor = if (isWaitingForInput) ideColors.runAmber else ideColors.cyanAccent,
+                            unfocusedBorderColor = ideColors.cyanAccent.copy(alpha = 0.5f),
                             cursorColor = ideColors.runAmber
                         ),
                         modifier = Modifier
                             .weight(1f)
+                            .focusRequester(focusRequester)
                             .testTag("shell_input_field")
                     )
 
                     FilledIconButton(
                         onClick = { executeSend() },
-                        enabled = !isRunning || pendingInputPrompt != null,
+                        enabled = !isRunning || isWaitingForInput,
                         colors = IconButtonDefaults.filledIconButtonColors(
                             containerColor = ideColors.runAmber,
                             contentColor = ideColors.onRunAmber
