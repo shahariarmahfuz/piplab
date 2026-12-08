@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
@@ -26,6 +28,8 @@ jobs:
 
           if not os.path.exists("debug.keystore"):
               text = ""
+              for path in glob.glob("app/build/gradle*"):
+                  pass
               for path in glob.glob("app/build.gradle*"):
                   with open(path, encoding="utf-8") as f:
                       text += f.read()
@@ -63,10 +67,13 @@ jobs:
           else
             gradle assembleDebug -x processDebugGoogleServices
           fi
+          cp $(ls app/build/outputs/apk/debug/*.apk | head -n 1) PyCraft-IDE.apk
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: PyCraft-IDE-APK
-          path: app/build/outputs/apk/debug/*.apk
+          tag_name: v1.0.${{ github.run_number }}
+          name: PyCraft IDE v1.0.${{ github.run_number }}
+          files: PyCraft-IDE.apk
+          generate_release_notes: true
           
