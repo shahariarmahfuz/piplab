@@ -171,10 +171,11 @@ fun CodeEditorView(
                 BasicTextField(
                     value = value,
                     onValueChange = { incoming ->
-                        val processed = SmartIndentHelper.applySmartIndentIfEnter(
+                        val processed = SmartAutoPairEngine.processImeChange(
                             previous = value,
                             current = incoming,
-                            tabSize = settings.tabSize
+                            tabSize = settings.tabSize,
+                            autoCloseEnabled = settings.autoClosePairs
                         )
                         onValueChange(processed)
                     },

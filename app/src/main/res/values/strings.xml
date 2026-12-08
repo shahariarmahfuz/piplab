@@ -63,6 +63,8 @@
     <string name="settings_word_wrap_desc">Wrap long code lines to fit screen width</string>
     <string name="settings_amoled_theme">AMOLED Black Theme</string>
     <string name="settings_amoled_theme_desc">Pure black surfaces for OLED screens</string>
+    <string name="settings_auto_close_pairs">Auto-close brackets &amp; quotes</string>
+    <string name="settings_auto_close_pairs_desc">Smartly pair (), [], {}, \"\", and \'\' with skip-over and selection wrap</string>
 
     <string name="dialog_new_file_title">New Python File</string>
     <string name="dialog_rename_file_title">Rename File</string>

@@ -13,7 +13,8 @@ data class EditorSettings(
     val fontSizeSp: Int = 14,
     val tabSize: Int = 4,
     val wordWrap: Boolean = false,
-    val amoledBlack: Boolean = false
+    val amoledBlack: Boolean = false,
+    val autoClosePairs: Boolean = true
 )
 
 enum class ActiveScreen {

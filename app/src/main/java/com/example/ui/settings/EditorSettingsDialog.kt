@@ -41,6 +41,7 @@ fun EditorSettingsDialog(
     onTabSizeChange: (Int) -> Unit,
     onWordWrapChange: (Boolean) -> Unit,
     onAmoledBlackChange: (Boolean) -> Unit,
+    onAutoClosePairsChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val ideColors = LocalIdeColors.current
@@ -179,6 +180,30 @@ fun EditorSettingsDialog(
                         checked = settings.amoledBlack,
                         onCheckedChange = onAmoledBlackChange,
                         modifier = Modifier.testTag("settings_amoled_switch")
+                    )
+                }
+
+                // Auto-close brackets & quotes toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = stringResource(R.string.settings_auto_close_pairs),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_auto_close_pairs_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoClosePairs,
+                        onCheckedChange = onAutoClosePairsChange,
+                        modifier = Modifier.testTag("settings_auto_close_switch")
                     )
                 }
             }

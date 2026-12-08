@@ -82,7 +82,7 @@ import com.example.model.PyFile
 import com.example.ui.drawer.FileDrawerContent
 import com.example.ui.drawer.FileNameDialog
 import com.example.ui.editor.CodeEditorView
-import com.example.ui.editor.SmartIndentHelper
+import com.example.ui.editor.SmartAutoPairEngine
 import com.example.ui.editor.SymbolBar
 import com.example.ui.interpreter.InterpreterScreen
 import com.example.ui.packages.PipManagerScreen
@@ -345,7 +345,11 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                     SymbolBar(
                                         tabSize = state.settings.tabSize,
                                         onInsertSymbol = { symbol ->
-                                            val updated = SmartIndentHelper.insertAtCursor(editorTextFieldValue, symbol)
+                                            val updated = SmartAutoPairEngine.insertSymbol(
+                                                current = editorTextFieldValue,
+                                                symbol = symbol,
+                                                autoCloseEnabled = state.settings.autoClosePairs
+                                            )
                                             editorTextFieldValue = updated
                                             viewModel.updateActiveFileContent(updated.text)
                                         }
@@ -467,6 +471,7 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
             onTabSizeChange = { viewModel.updateTabSize(it) },
             onWordWrapChange = { viewModel.updateWordWrap(it) },
             onAmoledBlackChange = { viewModel.updateAmoledBlack(it) },
+            onAutoClosePairsChange = { viewModel.updateAutoClosePairs(it) },
             onDismiss = { showSettingsDialog = false }
         )
     }

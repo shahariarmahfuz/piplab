@@ -40,6 +40,7 @@ class WorkspaceRepository(private val context: Context) {
         val TAB_SIZE = intPreferencesKey("tab_size")
         val WORD_WRAP = booleanPreferencesKey("word_wrap")
         val AMOLED_BLACK = booleanPreferencesKey("amoled_black")
+        val AUTO_CLOSE_PAIRS = booleanPreferencesKey("auto_close_pairs")
         val SAVED_PACKAGES = stringSetPreferencesKey("saved_user_packages")
     }
 
@@ -70,7 +71,8 @@ class WorkspaceRepository(private val context: Context) {
             fontSizeSp = (prefs[Keys.FONT_SIZE] ?: 14).coerceIn(12, 22),
             tabSize = if (prefs[Keys.TAB_SIZE] == 2) 2 else 4,
             wordWrap = prefs[Keys.WORD_WRAP] ?: false,
-            amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false
+            amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
+            autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true
         )
     }
 
@@ -80,13 +82,15 @@ class WorkspaceRepository(private val context: Context) {
                 fontSizeSp = (prefs[Keys.FONT_SIZE] ?: 14).coerceIn(12, 22),
                 tabSize = if (prefs[Keys.TAB_SIZE] == 2) 2 else 4,
                 wordWrap = prefs[Keys.WORD_WRAP] ?: false,
-                amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false
+                amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
+                autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true
             )
             val updated = transform(current)
             prefs[Keys.FONT_SIZE] = updated.fontSizeSp.coerceIn(12, 22)
             prefs[Keys.TAB_SIZE] = if (updated.tabSize == 2) 2 else 4
             prefs[Keys.WORD_WRAP] = updated.wordWrap
             prefs[Keys.AMOLED_BLACK] = updated.amoledBlack
+            prefs[Keys.AUTO_CLOSE_PAIRS] = updated.autoClosePairs
         }
     }
 

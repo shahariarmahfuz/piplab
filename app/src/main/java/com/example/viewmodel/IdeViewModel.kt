@@ -724,6 +724,10 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.updateSettings { it.copy(amoledBlack = enabled) } }
     }
 
+    fun updateAutoClosePairs(enabled: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(autoClosePairs = enabled) } }
+    }
+
     fun consumeSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
