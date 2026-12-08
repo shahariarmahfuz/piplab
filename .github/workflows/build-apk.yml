@@ -26,9 +26,9 @@ jobs:
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug
+            ./gradlew assembleDebug -x processDebugGoogleServices
           else
-            gradle assembleDebug
+            gradle assembleDebug -x processDebugGoogleServices
           fi
 
       - name: Upload APK
