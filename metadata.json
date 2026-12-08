@@ -1,0 +1,6 @@
+{
+  "name": "PyCraft IDE",
+  "description": "Mobile-first Python 3 IDE powered by Pyodide WebAssembly with interactive input(), syntax highlighting, quick-symbol keys, multi-file management, and micropip packages.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

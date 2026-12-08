@@ -1,0 +1,96 @@
+<resources>
+    <string name="app_name">PyCraft IDE</string>
+    <string name="cd_open_drawer">Open workspace drawer</string>
+    <string name="cd_packages">Open package manager</string>
+    <string name="cd_settings">Open editor settings</string>
+    <string name="cd_terminal">Open terminal output</string>
+    <string name="cd_run_code">Run Python code</string>
+    <string name="cd_stop_runtime">Stop and reset Python runtime</string>
+    <string name="cd_clear_terminal">Clear terminal output</string>
+    <string name="cd_back_to_editor">Back to editor</string>
+    <string name="cd_send_input">Send terminal input</string>
+    <string name="cd_new_file">Create new Python file</string>
+    <string name="cd_close_tab">Close file tab</string>
+    <string name="cd_more_file_options">File options</string>
+    <string name="cd_import_file">Import Python file from device</string>
+    <string name="cd_export_file">Export active Python file</string>
+    <string name="cd_close_drawer">Close drawer</string>
+    <string name="cd_install_package">Install package</string>
+    <string name="cd_chart_output">Matplotlib chart output</string>
+    <string name="cd_app_logo">PyCraft IDE logo</string>
+
+    <string name="status_loading_python">Loading Python 3.12...</string>
+    <string name="status_python_ready">Python Ready</string>
+    <string name="status_running">Running...</string>
+    <string name="status_waiting_input">Waiting for input</string>
+    <string name="status_runtime_error">Runtime Error</string>
+    <string name="status_resetting">Resetting runtime...</string>
+
+    <string name="drawer_workspace_title">Workspace</string>
+    <string name="drawer_files_section">Files</string>
+    <string name="drawer_templates_section">Starter Templates</string>
+    <string name="action_new_file">New File</string>
+    <string name="action_import_py">Import .py</string>
+    <string name="action_export_py">Export .py</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_create">Create</string>
+    <string name="action_save">Save</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_reset_runtime">Stop / Reset</string>
+    <string name="action_back_editor">Editor</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_send">Send</string>
+    <string name="action_install">Install</string>
+
+    <string name="terminal_title">Terminal</string>
+    <string name="terminal_empty_title">Ready to execute Python 3.12</string>
+    <string name="terminal_empty_hint">Tap the amber Play button to run your active script. Interactive input() and Matplotlib charts render right here.</string>
+    <string name="terminal_input_placeholder">Type input and press Enter...</string>
+
+    <string name="packages_title">Pip Packages</string>
+    <string name="packages_subtitle">Install pure-Python &amp; scientific packages via micropip</string>
+    <string name="packages_input_hint">Package name (e.g. requests, pytz)</string>
+    <string name="packages_quick_install">Quick Install</string>
+    <string name="packages_installed">Installed Packages</string>
+    <string name="packages_none_installed">No extra packages installed yet. Standard library is ready out of the box.</string>
+
+    <string name="settings_title">Editor Settings</string>
+    <string name="settings_font_size">Font Size</string>
+    <string name="settings_tab_size">Tab Size</string>
+    <string name="settings_word_wrap">Word Wrap</string>
+    <string name="settings_word_wrap_desc">Wrap long code lines to fit screen width</string>
+    <string name="settings_amoled_theme">AMOLED Black Theme</string>
+    <string name="settings_amoled_theme_desc">Pure black surfaces for OLED screens</string>
+
+    <string name="dialog_new_file_title">New Python File</string>
+    <string name="dialog_rename_file_title">Rename File</string>
+    <string name="dialog_filename_hint">script.py</string>
+    <string name="dialog_delete_title">Delete File?</string>
+    <string name="dialog_delete_message">Remove %1$s from your workspace? This cannot be undone.</string>
+
+    <string name="drawer_run_section">Run</string>
+    <string name="drawer_tools_section">Tools</string>
+    <string name="nav_interpreter">Interpreter</string>
+    <string name="nav_terminal_shell">Terminal</string>
+    <string name="nav_pip">Pip</string>
+    <string name="nav_samples">Samples</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="repl_title">Python Interpreter</string>
+    <string name="repl_input_hint">Enter Python code...</string>
+    <string name="cd_repl_reset">Reset interpreter session</string>
+    <string name="cd_history_up">Previous command in history</string>
+    <string name="cd_history_down">Next command in history</string>
+    <string name="cd_insert_tab">Insert 4 spaces</string>
+
+    <string name="shell_title">Terminal</string>
+    <string name="shell_input_hint">Enter command (try ls, help, python main.py)...</string>
+
+    <string name="pip_tab_install">Install</string>
+    <string name="pip_tab_libraries">Libraries</string>
+    <string name="pip_search_hint">Filter installed libraries...</string>
+    <string name="pip_install_log_title">Installation Log</string>
+    <string name="cd_uninstall_package">Uninstall package</string>
+</resources>

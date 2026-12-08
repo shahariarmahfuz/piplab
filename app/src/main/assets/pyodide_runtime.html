@@ -1,0 +1,1231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PyCraft Pyodide Runtime</title>
+</head>
+<body>
+<script>
+(function () {
+  'use strict';
+
+  const PYODIDE_INDEX_URL = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/';
+  const PYODIDE_SCRIPT_URL = PYODIDE_INDEX_URL + 'pyodide.js';
+
+  let pyodide = null;
+  let micropipLoaded = false;
+  let pendingInputResolver = null;
+  let isExecuting = false;
+  let activeChannel = 'runner'; // 'runner' | 'repl' | 'shell'
+
+  function bridgeCall(method, ...args) {
+    try {
+      if (window.AndroidBridge && typeof window.AndroidBridge[method] === 'function') {
+        window.AndroidBridge[method](...args);
+      }
+    } catch (e) {
+      console.error('AndroidBridge error:', method, e);
+    }
+  }
+
+  function emitStdout(text) {
+    const s = String(text);
+    if (activeChannel === 'repl') {
+      bridgeCall('onReplStdout', s);
+    } else if (activeChannel === 'shell') {
+      bridgeCall('onShellStdout', s);
+    } else {
+      bridgeCall('onStdout', s);
+    }
+  }
+
+  function emitStderr(text) {
+    const s = String(text);
+    if (activeChannel === 'repl') {
+      bridgeCall('onReplStderr', s);
+    } else if (activeChannel === 'shell') {
+      bridgeCall('onShellStderr', s);
+    } else {
+      bridgeCall('onStderr', s);
+    }
+  }
+
+  function emitImage(base64Png) {
+    const s = String(base64Png);
+    if (activeChannel === 'repl') {
+      bridgeCall('onReplImageOutput', s);
+    } else if (activeChannel === 'shell') {
+      bridgeCall('onShellImageOutput', s);
+    } else {
+      bridgeCall('onImageOutput', s);
+    }
+  }
+
+  // Expose JS callbacks to Python
+  window.__pycraft_stdout__ = function (text) {
+    emitStdout(text);
+  };
+
+  window.__pycraft_stderr__ = function (text) {
+    emitStderr(text);
+  };
+
+  window.__pycraft_image__ = function (base64Png) {
+    emitImage(base64Png);
+  };
+
+  window.__pycraft_fs_sync__ = function (action, name, content) {
+    bridgeCall('onWorkspaceFileSynced', String(action), String(name), String(content || ''));
+  };
+
+  window.__pycraft_async_input__ = function (promptText) {
+    return new Promise((resolve) => {
+      pendingInputResolver = resolve;
+      const p = String(promptText || '');
+      if (activeChannel === 'repl') {
+        bridgeCall('onReplInputRequested', p);
+      } else if (activeChannel === 'shell') {
+        bridgeCall('onShellInputRequested', p);
+      } else {
+        bridgeCall('onInputRequested', p);
+      }
+    });
+  };
+
+  window.__pycraft_sync_prompt__ = function (promptText) {
+    return window.prompt(activeChannel + '::' + String(promptText || ''), '');
+  };
+
+  window.__resolveInput = function (value) {
+    if (pendingInputResolver) {
+      const resolver = pendingInputResolver;
+      pendingInputResolver = null;
+      resolver(value);
+    }
+  };
+
+  window.__cancelInput = function () {
+    if (pendingInputResolver) {
+      const resolver = pendingInputResolver;
+      pendingInputResolver = null;
+      resolver(null);
+    }
+  };
+
+  const BOOTSTRAP_PYTHON = `
+import ast
+import builtins
+import codeop
+import importlib
+import importlib.util
+import io
+import json
+import os
+import shlex
+import shutil
+import sys
+import traceback
+import js
+
+os.environ["MPLBACKEND"] = "Agg"
+
+class _PyCraftStream:
+    def __init__(self, writer_fn):
+        self._writer = writer_fn
+        self.encoding = "utf-8"
+
+    def write(self, data):
+        if data:
+            self._writer(str(data))
+        return len(data) if data else 0
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return True
+
+    def writable(self):
+        return True
+
+sys.stdout = _PyCraftStream(js.__pycraft_stdout__)
+sys.stderr = _PyCraftStream(js.__pycraft_stderr__)
+
+async def __terminal_input__(prompt=""):
+    if prompt is not None and str(prompt) != "":
+        sys.stdout.write(str(prompt))
+        sys.stdout.flush()
+    val = await js.__pycraft_async_input__(str(prompt) if prompt is not None else "")
+    if val is None:
+        raise KeyboardInterrupt("Execution interrupted")
+    text = str(val)
+    sys.stdout.write(text + "\\n")
+    sys.stdout.flush()
+    return text
+
+def __sync_fallback_input__(prompt=""):
+    if prompt is not None and str(prompt) != "":
+        sys.stdout.write(str(prompt))
+        sys.stdout.flush()
+    val = js.__pycraft_sync_prompt__(str(prompt) if prompt is not None else "")
+    if val is None:
+        raise KeyboardInterrupt("Execution interrupted")
+    text = str(val)
+    sys.stdout.write(text + "\\n")
+    sys.stdout.flush()
+    return text
+
+builtins.input = __sync_fallback_input__
+
+def __pycraft_import_star__(module_name, level, target_globals):
+    mod = __import__(module_name, target_globals, target_globals, ["*"], level)
+    names = getattr(mod, "__all__", None)
+    if names is None:
+        names = [n for n in dir(mod) if not n.startswith("_")]
+    for n in names:
+        target_globals[n] = getattr(mod, n)
+
+class _InputAwaitTransformer(ast.NodeTransformer):
+    def __init__(self):
+        super().__init__()
+        self._sync_depth = 0
+
+    def visit_FunctionDef(self, node):
+        self._sync_depth += 1
+        node = self.generic_visit(node)
+        self._sync_depth -= 1
+        return node
+
+    def visit_Lambda(self, node):
+        self._sync_depth += 1
+        node = self.generic_visit(node)
+        self._sync_depth -= 1
+        return node
+
+    def visit_ClassDef(self, node):
+        self._sync_depth += 1
+        node = self.generic_visit(node)
+        self._sync_depth -= 1
+        return node
+
+    def visit_AsyncFunctionDef(self, node):
+        prev = self._sync_depth
+        self._sync_depth = 0
+        node = self.generic_visit(node)
+        self._sync_depth = prev
+        return node
+
+    def visit_ImportFrom(self, node):
+        if self._sync_depth == 0 and any(a.name == "*" for a in node.names):
+            mod_name = node.module or ""
+            call = ast.Expr(
+                value=ast.Call(
+                    func=ast.Name(id="__pycraft_import_star__", ctx=ast.Load()),
+                    args=[
+                        ast.Constant(value=mod_name),
+                        ast.Constant(value=node.level or 0),
+                        ast.Call(func=ast.Name(id="globals", ctx=ast.Load()), args=[], keywords=[]),
+                    ],
+                    keywords=[],
+                )
+            )
+            return ast.copy_location(call, node)
+        return node
+
+    def visit_Call(self, node):
+        node = self.generic_visit(node)
+        if (
+            self._sync_depth == 0
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "input"
+        ):
+            new_call = ast.Call(
+                func=ast.Name(id="__terminal_input__", ctx=ast.Load()),
+                args=node.args,
+                keywords=node.keywords,
+            )
+            ast.copy_location(new_call, node)
+            awaited = ast.Await(value=new_call)
+            return ast.copy_location(awaited, node)
+        return node
+
+def _collect_top_level_names(stmts):
+    names = set()
+    def visit_target(target):
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                visit_target(elt)
+        elif isinstance(target, ast.Starred):
+            visit_target(target.value)
+
+    def scan(body):
+        for stmt in body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    visit_target(t)
+            elif isinstance(stmt, ast.AnnAssign):
+                visit_target(stmt.target)
+            elif isinstance(stmt, ast.AugAssign):
+                visit_target(stmt.target)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(stmt.name)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                visit_target(stmt.target)
+                scan(stmt.body)
+                scan(stmt.orelse)
+            elif isinstance(stmt, ast.If):
+                scan(stmt.body)
+                scan(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                scan(stmt.body)
+                scan(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        visit_target(item.optional_vars)
+                scan(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                scan(stmt.body)
+                for h in stmt.handlers:
+                    if h.name:
+                        names.add(h.name)
+                    scan(h.body)
+                scan(stmt.orelse)
+                scan(stmt.finalbody)
+    scan(stmts)
+    names.discard("__user_main__")
+    return sorted(names)
+
+def _patch_matplotlib_if_available():
+    try:
+        if importlib.util.find_spec("matplotlib") is not None:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as _plt
+            import base64
+
+            def _pycraft_show(*args, **kwargs):
+                for fignum in list(_plt.get_fignums()):
+                    fig = _plt.figure(fignum)
+                    buf = io.BytesIO()
+                    fig.savefig(
+                        buf,
+                        format="png",
+                        dpi=160,
+                        bbox_inches="tight",
+                        facecolor=fig.get_facecolor(),
+                    )
+                    buf.seek(0)
+                    b64 = base64.b64encode(buf.read()).decode("ascii")
+                    js.__pycraft_image__(b64)
+                    buf.close()
+                _plt.close("all")
+
+            _plt.show = _pycraft_show
+    except Exception:
+        pass
+
+def _format_clean_traceback(exc):
+    tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    filtered = []
+    skip_next_code_line = False
+    for line in tb_lines:
+        if (
+            'File "<pycraft_runner>"' in line
+            or 'in __pycraft_execute__' in line
+            or 'in __pycraft_repl_eval__' in line
+            or 'File "<exec>"' in line
+        ):
+            skip_next_code_line = True
+            continue
+        if skip_next_code_line and line.startswith("    "):
+            skip_next_code_line = False
+            continue
+        skip_next_code_line = False
+        cleaned = line.replace(", in __user_main__", ", in <module>").replace(", in __repl_exec__", ", in <stdin>")
+        filtered.append(cleaned)
+    return "".join(filtered)
+
+async def __pycraft_execute__(code, filename="main.py", argv=None):
+    _patch_matplotlib_if_available()
+    prev_argv = list(sys.argv)
+    sys.argv = list(argv) if argv else [filename]
+    try:
+        try:
+            tree = ast.parse(code, filename=filename)
+        except SyntaxError as e:
+            sys.stderr.write("".join(traceback.format_exception(type(e), e, None)))
+            sys.stderr.flush()
+            return False
+
+        transformer = _InputAwaitTransformer()
+        tree = transformer.visit(tree)
+
+        future_imports = []
+        remaining_body = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+                future_imports.append(stmt)
+            else:
+                remaining_body.append(stmt)
+
+        if not remaining_body:
+            remaining_body = [ast.Pass()]
+
+        top_names = _collect_top_level_names(remaining_body)
+        func_body = []
+        if top_names:
+            func_body.append(ast.Global(names=top_names))
+        func_body.extend(remaining_body)
+
+        wrapper_func = ast.AsyncFunctionDef(
+            name="__user_main__",
+            args=ast.arguments(
+                posonlyargs=[],
+                args=[],
+                vararg=None,
+                kwonlyargs=[],
+                kw_defaults=[],
+                kwarg=None,
+                defaults=[],
+            ),
+            body=func_body,
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+            lineno=1,
+            col_offset=0,
+        )
+
+        wrapper_module = ast.Module(
+            body=future_imports + [wrapper_func],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(wrapper_module)
+
+        user_globals = {
+            "__name__": "__main__",
+            "__file__": filename,
+            "__builtins__": builtins,
+            "__terminal_input__": __terminal_input__,
+            "__pycraft_import_star__": __pycraft_import_star__,
+        }
+
+        try:
+            compiled = compile(wrapper_module, filename, "exec")
+            exec(compiled, user_globals)
+            await user_globals["__user_main__"]()
+            return True
+        except BaseException as exc:
+            if isinstance(exc, SystemExit):
+                code_val = exc.code
+                if code_val not in (None, 0):
+                    sys.stderr.write(f"SystemExit: {code_val}\\n")
+                    sys.stderr.flush()
+                return code_val in (None, 0)
+            sys.stderr.write(_format_clean_traceback(exc))
+            sys.stderr.flush()
+            return False
+    finally:
+        sys.argv = prev_argv
+
+# =========================================================
+# Persistent Interactive Python REPL State
+# =========================================================
+def _new_repl_namespace():
+    return {
+        "__name__": "__main__",
+        "__doc__": None,
+        "__builtins__": builtins,
+        "__terminal_input__": __terminal_input__,
+        "__pycraft_import_star__": __pycraft_import_star__,
+    }
+
+__repl_globals__ = _new_repl_namespace()
+__repl_buffer__ = []
+
+def __pycraft_repl_banner__():
+    ver = sys.version.replace("\\n", " ")
+    return f"Python {ver} on {sys.platform}\\nPyCraft Interactive Interpreter (Pyodide WebAssembly)\\nType expressions or multi-line blocks; press Enter on a blank line to finish blocks."
+
+def __pycraft_repl_reset__():
+    global __repl_globals__, __repl_buffer__
+    __repl_globals__ = _new_repl_namespace()
+    __repl_buffer__ = []
+    return __pycraft_repl_banner__()
+
+def _repl_display_value(val):
+    if val is not None:
+        __repl_globals__["_"] = val
+        sys.stdout.write(repr(val) + "\\n")
+        sys.stdout.flush()
+
+async def __pycraft_repl_eval__(line):
+    global __repl_buffer__
+    _patch_matplotlib_if_available()
+
+    in_block = len(__repl_buffer__) > 0
+    if in_block:
+        if line.strip() == "":
+            source = "\\n".join(__repl_buffer__) + "\\n"
+            __repl_buffer__ = []
+        else:
+            __repl_buffer__.append(line)
+            return "more"
+    else:
+        if line.strip() == "":
+            return "ok"
+        try:
+            compiled_check = codeop.compile_command(line, "<stdin>", "single")
+        except (SyntaxError, OverflowError, ValueError) as e:
+            sys.stderr.write("".join(traceback.format_exception(type(e), e, None)))
+            sys.stderr.flush()
+            return "error"
+        if compiled_check is None:
+            __repl_buffer__.append(line)
+            return "more"
+        source = line
+
+    try:
+        tree = ast.parse(source, filename="<stdin>", mode="exec")
+    except SyntaxError as e:
+        sys.stderr.write("".join(traceback.format_exception(type(e), e, None)))
+        sys.stderr.flush()
+        return "error"
+
+    if not tree.body:
+        return "ok"
+
+    transformer = _InputAwaitTransformer()
+    tree = transformer.visit(tree)
+
+    # If the final statement is a bare expression, display its repr like standard Python REPL
+    last_stmt = tree.body[-1]
+    if isinstance(last_stmt, ast.Expr):
+        display_call = ast.Expr(
+            value=ast.Call(
+                func=ast.Name(id="__repl_display_value__", ctx=ast.Load()),
+                args=[last_stmt.value],
+                keywords=[],
+            )
+        )
+        ast.copy_location(display_call, last_stmt)
+        tree.body[-1] = display_call
+
+    top_names = _collect_top_level_names(tree.body)
+    func_body = []
+    if top_names:
+        func_body.append(ast.Global(names=top_names))
+    func_body.extend(tree.body)
+
+    wrapper_func = ast.AsyncFunctionDef(
+        name="__repl_exec__",
+        args=ast.arguments(
+            posonlyargs=[], args=[], vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[]
+        ),
+        body=func_body,
+        decorator_list=[],
+        returns=None,
+        type_comment=None,
+        lineno=1,
+        col_offset=0,
+    )
+    wrapper_mod = ast.Module(body=[wrapper_func], type_ignores=[])
+    ast.fix_missing_locations(wrapper_mod)
+
+    __repl_globals__["__repl_display_value__"] = _repl_display_value
+    __repl_globals__["__terminal_input__"] = __terminal_input__
+    __repl_globals__["__pycraft_import_star__"] = __pycraft_import_star__
+
+    try:
+        code_obj = compile(wrapper_mod, "<stdin>", "exec")
+        exec(code_obj, __repl_globals__)
+        await __repl_globals__["__repl_exec__"]()
+        return "ok"
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            sys.stderr.write(f"SystemExit: {exc.code}\\n")
+            sys.stderr.flush()
+            return "error"
+        sys.stderr.write(_format_clean_traceback(exc))
+        sys.stderr.flush()
+        return "error"
+
+# =========================================================
+# Workspace Shell (Emscripten Virtual Filesystem)
+# =========================================================
+__shell_cwd__ = "/home/pyodide"
+
+def _resolve_shell_path(raw_path):
+    if not raw_path or raw_path == "~":
+        return "/home/pyodide"
+    if raw_path.startswith("~/"):
+        raw_path = "/home/pyodide/" + raw_path[2:]
+    if os.path.isabs(raw_path):
+        return os.path.normpath(raw_path)
+    return os.path.normpath(os.path.join(__shell_cwd__, raw_path))
+
+def _format_cwd_prompt():
+    if __shell_cwd__ == "/home/pyodide":
+        return "~"
+    if __shell_cwd__.startswith("/home/pyodide/"):
+        return "~/" + __shell_cwd__[len("/home/pyodide/"):]
+    return __shell_cwd__
+
+def _notify_workspace_if_root_py(full_path, action):
+    parent = os.path.dirname(full_path)
+    base = os.path.basename(full_path)
+    if parent == "/home/pyodide" and base.endswith(".py"):
+        if action == "upsert" and os.path.isfile(full_path):
+            try:
+                with open(full_path, "r", encoding="utf-8") as fh:
+                    js.__pycraft_fs_sync__("upsert", base, fh.read())
+            except Exception:
+                pass
+        elif action == "delete":
+            js.__pycraft_fs_sync__("delete", base, "")
+
+async def __pycraft_shell_exec__(raw_command):
+    global __shell_cwd__
+    cmd_str = raw_command.strip()
+    if not cmd_str:
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "none"})
+
+    try:
+        tokens = shlex.split(cmd_str)
+    except ValueError as e:
+        sys.stderr.write(f"shell: syntax error: {e}\\n")
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+
+    if not tokens:
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "none"})
+
+    cmd = tokens[0]
+    args = tokens[1:]
+
+    try:
+        os.chdir(__shell_cwd__)
+    except Exception:
+        __shell_cwd__ = "/home/pyodide"
+        os.chdir(__shell_cwd__)
+
+    if cmd == "clear":
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "clear"})
+
+    if cmd == "help":
+        help_text = (
+            "PyCraft Workspace Shell Commands:\\n"
+            "  ls [-l] [path]         List files and directories\\n"
+            "  pwd                    Print current working directory\\n"
+            "  cd [dir]               Change directory (~ is /home/pyodide)\\n"
+            "  cat <file>             Display file contents\\n"
+            "  touch <file>           Create empty file (syncs .py files to editor)\\n"
+            "  mkdir [-p] <dir>       Create directory\\n"
+            "  rm [-r] <target>       Remove file or directory\\n"
+            "  python <file.py>       Run Python script with full input() support\\n"
+            "  python -c \\"<code>\\"     Execute inline Python code\\n"
+            "  python --version       Show Python version\\n"
+            "  pip install <pkg>      Install package via micropip\\n"
+            "  pip list               List installed Python packages\\n"
+            "  pip uninstall <pkg>    Uninstall package via micropip\\n"
+            "  clear                  Clear terminal output\\n"
+            "  help                   Show this command reference\\n"
+        )
+        sys.stdout.write(help_text)
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "pwd":
+        sys.stdout.write(__shell_cwd__ + "\\n")
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "cd":
+        target = _resolve_shell_path(args[0] if args else "~")
+        if not os.path.exists(target):
+            sys.stderr.write(f"cd: no such file or directory: {args[0]}\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        if not os.path.isdir(target):
+            sys.stderr.write(f"cd: not a directory: {args[0]}\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        __shell_cwd__ = target
+        os.chdir(__shell_cwd__)
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "ls":
+        long_fmt = False
+        show_all = False
+        target_arg = None
+        for a in args:
+            if a.startswith("-"):
+                if "l" in a:
+                    long_fmt = True
+                if "a" in a:
+                    show_all = True
+            else:
+                target_arg = a
+        target = _resolve_shell_path(target_arg) if target_arg else __shell_cwd__
+        if not os.path.exists(target):
+            sys.stderr.write(f"ls: cannot access '{target_arg}': No such file or directory\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        if os.path.isfile(target):
+            sys.stdout.write(os.path.basename(target) + "\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+        entries = sorted(os.listdir(target))
+        if not show_all:
+            entries = [e for e in entries if not e.startswith(".")]
+        if not entries:
+            sys.stdout.write("(empty directory)\\n")
+        elif long_fmt:
+            for e in entries:
+                full = os.path.join(target, e)
+                is_dir = os.path.isdir(full)
+                size = 0 if is_dir else os.path.getsize(full)
+                kind = "d" if is_dir else "-"
+                suffix = "/" if is_dir else ""
+                sys.stdout.write(f"{kind}rw-r--r--  {size:>7}  {e}{suffix}\\n")
+        else:
+            formatted = [e + ("/" if os.path.isdir(os.path.join(target, e)) else "") for e in entries]
+            sys.stdout.write("  ".join(formatted) + "\\n")
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "cat":
+        if not args:
+            sys.stderr.write("cat: missing file operand\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        for a in args:
+            target = _resolve_shell_path(a)
+            if not os.path.exists(target):
+                sys.stderr.write(f"cat: {a}: No such file or directory\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+            if os.path.isdir(target):
+                sys.stderr.write(f"cat: {a}: Is a directory\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+                sys.stdout.write(content)
+                if content and not content.endswith("\\n"):
+                    sys.stdout.write("\\n")
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "touch":
+        if not args:
+            sys.stderr.write("touch: missing file operand\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        for a in args:
+            target = _resolve_shell_path(a)
+            parent = os.path.dirname(target)
+            if parent and not os.path.exists(parent):
+                sys.stderr.write(f"touch: cannot touch '{a}': No such file or directory\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+            if not os.path.exists(target):
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write("")
+            else:
+                os.utime(target, None)
+            _notify_workspace_if_root_py(target, "upsert")
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "mkdir":
+        parents = False
+        targets = []
+        for a in args:
+            if a in ("-p", "--parents"):
+                parents = True
+            else:
+                targets.append(a)
+        if not targets:
+            sys.stderr.write("mkdir: missing operand\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        for t in targets:
+            full = _resolve_shell_path(t)
+            try:
+                if parents:
+                    os.makedirs(full, exist_ok=True)
+                else:
+                    os.mkdir(full)
+            except OSError as e:
+                sys.stderr.write(f"mkdir: cannot create directory '{t}': {e.strerror or e}\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd == "rm":
+        recursive = False
+        force = False
+        targets = []
+        for a in args:
+            if a.startswith("-"):
+                if "r" in a or "R" in a:
+                    recursive = True
+                if "f" in a:
+                    force = True
+            else:
+                targets.append(a)
+        if not targets:
+            sys.stderr.write("rm: missing operand\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        for t in targets:
+            full = _resolve_shell_path(t)
+            if not os.path.exists(full):
+                if not force:
+                    sys.stderr.write(f"rm: cannot remove '{t}': No such file or directory\\n")
+                    return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+                continue
+            try:
+                if os.path.isdir(full):
+                    if recursive:
+                        shutil.rmtree(full)
+                    else:
+                        sys.stderr.write(f"rm: cannot remove '{t}': Is a directory (use rm -r)\\n")
+                        return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+                else:
+                    os.remove(full)
+                    _notify_workspace_if_root_py(full, "delete")
+            except OSError as e:
+                sys.stderr.write(f"rm: cannot remove '{t}': {e.strerror or e}\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+
+    if cmd in ("python", "python3"):
+        if not args or args[0] in ("--version", "-V"):
+            sys.stdout.write(f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok"})
+        if args[0] == "-c":
+            if len(args) < 2:
+                sys.stderr.write("python: -c requires an argument\\n")
+                return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+            code_snippet = args[1]
+            ok = await __pycraft_execute__(code_snippet, "<string>", ["-c"] + args[2:])
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok" if ok else "error"})
+        script_path = _resolve_shell_path(args[0])
+        if not os.path.exists(script_path):
+            sys.stderr.write(f"python: can't open file '{args[0]}': [Errno 2] No such file or directory\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        if os.path.isdir(script_path):
+            sys.stderr.write(f"python: '{args[0]}' is a directory\\n")
+            return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+        with open(script_path, "r", encoding="utf-8") as fh:
+            script_code = fh.read()
+        ok = await __pycraft_execute__(script_code, os.path.basename(script_path), args)
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "ok" if ok else "error"})
+
+    if cmd in ("pip", "pip3"):
+        return json.dumps({"cwd": _format_cwd_prompt(), "action": "pip", "args": args})
+
+    sys.stderr.write(f"shell: command not found: {cmd}\\nType 'help' to see available commands.\\n")
+    return json.dumps({"cwd": _format_cwd_prompt(), "action": "error"})
+`;
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[src="' + src + '"]');
+      if (existing) {
+        if (typeof window.loadPyodide === 'function') {
+          resolve();
+          return;
+        }
+        existing.remove();
+      }
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('Network error loading Pyodide CDN'));
+      document.head.appendChild(script);
+    });
+  }
+
+  async function ensureMicropip() {
+    if (!micropipLoaded) {
+      await pyodide.loadPackage('micropip');
+      micropipLoaded = true;
+    }
+  }
+
+  async function emitInstalledPackagesList() {
+    if (!pyodide) return;
+    try {
+      await ensureMicropip();
+      const listJson = await pyodide.runPythonAsync(`
+import json, micropip
+pkgs = [{"name": name, "version": str(info.version)} for name, info in sorted(micropip.list().items(), key=lambda kv: kv[0].lower())]
+json.dumps(pkgs)
+`);
+      bridgeCall('onInstalledPackages', listJson);
+    } catch (_) {}
+  }
+
+  function formatFriendlyPipError(pkgName, rawErr) {
+    const msg = rawErr && rawErr.message ? rawErr.message : String(rawErr);
+    const lower = msg.toLowerCase();
+    if (
+      lower.includes("can't find a pure python 3 wheel") ||
+      lower.includes('no pure python') ||
+      lower.includes('wheel') && lower.includes('not found')
+    ) {
+      return (
+        'Could not install "' + pkgName + '": No pure-Python 3 wheel or Pyodide WebAssembly build is available. ' +
+        'Packages with native C/C++/Rust extensions must be compiled for Pyodide (e.g. numpy, matplotlib, pandas, sympy, scipy).'
+      );
+    }
+    if (lower.includes('404') || lower.includes("can't fetch metadata")) {
+      return 'Package "' + pkgName + '" was not found on PyPI. Check the spelling and try again.';
+    }
+    return 'Failed to install "' + pkgName + '": ' + msg;
+  }
+
+  function syncFilesToFs(files) {
+    if (!pyodide || !Array.isArray(files)) return;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f && f.name) {
+        const safeName = f.name.replace(/^\/+/, '');
+        try {
+          pyodide.FS.writeFile('/home/pyodide/' + safeName, f.content || '', { encoding: 'utf8' });
+        } catch (fsErr) {
+          console.warn('FS write warning:', safeName, fsErr);
+        }
+      }
+    }
+  }
+
+  window.initPyodide = async function () {
+    try {
+      bridgeCall('onStatus', 'loading', 'Loading Python 3.12...');
+      await loadScript(PYODIDE_SCRIPT_URL);
+      if (typeof window.loadPyodide !== 'function') {
+        throw new Error('loadPyodide unavailable after script load');
+      }
+      pyodide = await window.loadPyodide({
+        indexURL: PYODIDE_INDEX_URL,
+      });
+
+      await pyodide.runPythonAsync(`
+import sys, os
+os.makedirs("/home/pyodide", exist_ok=True)
+os.chdir("/home/pyodide")
+if "/home/pyodide" not in sys.path:
+    sys.path.insert(0, "/home/pyodide")
+`);
+      await pyodide.runPythonAsync(BOOTSTRAP_PYTHON);
+
+      const version = await pyodide.runPythonAsync(
+        'import sys; f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"'
+      );
+      const banner = await pyodide.runPythonAsync('__pycraft_repl_banner__()');
+      bridgeCall('onReplBanner', String(banner));
+      bridgeCall('onStatus', 'ready', 'Python ' + version + ' Ready');
+
+      // Warm up micropip list asynchronously so Libraries tab is immediately populated
+      emitInstalledPackagesList();
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      bridgeCall('onStatus', 'error', 'Failed to initialize Python: ' + msg);
+    }
+  };
+
+  window.runPythonCode = async function (payloadJson) {
+    if (!pyodide) {
+      bridgeCall('onStderr', 'Python runtime is still loading. Please wait a moment.\n');
+      bridgeCall('onRunFinished', false, 0);
+      return;
+    }
+    if (isExecuting) {
+      bridgeCall('onStderr', 'A script is already running. Tap Stop / Reset to interrupt.\n');
+      return;
+    }
+
+    activeChannel = 'runner';
+    isExecuting = true;
+    const startTime = performance.now();
+    let success = false;
+    try {
+      const payload = JSON.parse(payloadJson);
+      const activeFile = payload.activeFile || 'main.py';
+      const code = payload.code || '';
+      syncFilesToFs(payload.files || []);
+
+      await pyodide.runPythonAsync(`
+import sys, importlib, os
+os.chdir("/home/pyodide")
+importlib.invalidate_caches()
+for _m in list(sys.modules.keys()):
+    _mod = sys.modules.get(_m)
+    _mf = getattr(_mod, "__file__", None)
+    if _mf and str(_mf).startswith("/home/pyodide/"):
+        del sys.modules[_m]
+`);
+
+      pyodide.globals.set('__pycraft_code__', code);
+      pyodide.globals.set('__pycraft_filename__', activeFile);
+      const result = await pyodide.runPythonAsync(
+        'await __pycraft_execute__(__pycraft_code__, __pycraft_filename__)'
+      );
+      success = Boolean(result);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      bridgeCall('onStderr', 'Runtime Error: ' + msg + '\n');
+      success = false;
+    } finally {
+      isExecuting = false;
+      pendingInputResolver = null;
+      const elapsedMs = Math.max(1, Math.round(performance.now() - startTime));
+      bridgeCall('onRunFinished', success, elapsedMs);
+    }
+  };
+
+  window.runReplLine = async function (payloadJson) {
+    if (!pyodide) {
+      bridgeCall('onReplStderr', 'Python runtime is still loading. Please wait a moment.\n');
+      bridgeCall('onReplEvalFinished', false);
+      return;
+    }
+    if (isExecuting) {
+      bridgeCall('onReplStderr', 'Python is busy executing another task.\n');
+      return;
+    }
+
+    activeChannel = 'repl';
+    isExecuting = true;
+    let needsMore = false;
+    try {
+      const payload = JSON.parse(payloadJson);
+      const line = payload.line || '';
+      syncFilesToFs(payload.files || []);
+
+      pyodide.globals.set('__pycraft_repl_line__', line);
+      const status = await pyodide.runPythonAsync('await __pycraft_repl_eval__(__pycraft_repl_line__)');
+      needsMore = String(status) === 'more';
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      bridgeCall('onReplStderr', 'REPL Error: ' + msg + '\n');
+    } finally {
+      isExecuting = false;
+      pendingInputResolver = null;
+      bridgeCall('onReplEvalFinished', needsMore);
+    }
+  };
+
+  window.resetReplSession = async function () {
+    if (!pyodide) return;
+    try {
+      const banner = await pyodide.runPythonAsync('__pycraft_repl_reset__()');
+      bridgeCall('onReplBanner', String(banner));
+    } catch (err) {
+      bridgeCall('onReplStderr', 'Failed to reset REPL: ' + String(err) + '\n');
+    }
+  };
+
+  window.runShellCommand = async function (payloadJson) {
+    if (!pyodide) {
+      bridgeCall('onShellStderr', 'Python runtime is still loading. Please wait a moment.\n');
+      bridgeCall('onShellCommandFinished', '~', false);
+      return;
+    }
+    if (isExecuting) {
+      bridgeCall('onShellStderr', 'Another command is currently running.\n');
+      return;
+    }
+
+    activeChannel = 'shell';
+    isExecuting = true;
+    let cwd = '~';
+    let ok = true;
+    try {
+      const payload = JSON.parse(payloadJson);
+      const command = payload.command || '';
+      syncFilesToFs(payload.files || []);
+
+      pyodide.globals.set('__pycraft_shell_cmd__', command);
+      const resultJson = await pyodide.runPythonAsync('await __pycraft_shell_exec__(__pycraft_shell_cmd__)');
+      const res = JSON.parse(String(resultJson));
+      cwd = res.cwd || '~';
+
+      if (res.action === 'clear') {
+        bridgeCall('onShellClear');
+      } else if (res.action === 'pip') {
+        ok = await handleShellPipCommand(res.args || []);
+      } else if (res.action === 'error') {
+        ok = false;
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      bridgeCall('onShellStderr', 'Shell Error: ' + msg + '\n');
+      ok = false;
+    } finally {
+      isExecuting = false;
+      pendingInputResolver = null;
+      bridgeCall('onShellCommandFinished', cwd, ok);
+    }
+  };
+
+  async function handleShellPipCommand(args) {
+    if (!args || args.length === 0) {
+      emitStdout('Usage:\n  pip install <package>\n  pip list\n  pip uninstall <package>\n');
+      return true;
+    }
+    const sub = args[0].toLowerCase();
+    try {
+      await ensureMicropip();
+      if (sub === 'list') {
+        const table = await pyodide.runPythonAsync(`
+import micropip
+items = sorted(micropip.list().items(), key=lambda kv: kv[0].lower())
+lines = ["Package                  Version", "------------------------ -------------"]
+for name, info in items:
+    lines.append(f"{name:<24} {info.version}")
+"\\n".join(lines) + "\\n"
+`);
+        emitStdout(table);
+        await emitInstalledPackagesList();
+        return true;
+      }
+      if (sub === 'install') {
+        const pkgs = args.slice(1).filter((a) => !a.startsWith('-'));
+        if (pkgs.length === 0) {
+          emitStderr('pip install: specify at least one package name.\n');
+          return false;
+        }
+        for (let i = 0; i < pkgs.length; i++) {
+          const pkg = pkgs[i];
+          emitStdout('Collecting ' + pkg + '...\n');
+          try {
+            pyodide.globals.set('__pycraft_pkg__', pkg);
+            await pyodide.runPythonAsync(`
+import micropip
+await micropip.install(__pycraft_pkg__)
+_patch_matplotlib_if_available()
+`);
+            emitStdout('Successfully installed ' + pkg + '\n');
+            bridgeCall('onPackagePersistedChange', pkg, 'add');
+          } catch (err) {
+            emitStderr(formatFriendlyPipError(pkg, err) + '\n');
+            return false;
+          }
+        }
+        await emitInstalledPackagesList();
+        return true;
+      }
+      if (sub === 'uninstall') {
+        const pkgs = args.slice(1).filter((a) => !a.startsWith('-'));
+        if (pkgs.length === 0) {
+          emitStderr('pip uninstall: specify a package name.\n');
+          return false;
+        }
+        for (let i = 0; i < pkgs.length; i++) {
+          const pkg = pkgs[i];
+          try {
+            pyodide.globals.set('__pycraft_pkg__', pkg);
+            await pyodide.runPythonAsync(`
+import micropip
+micropip.uninstall(__pycraft_pkg__)
+`);
+            emitStdout('Successfully uninstalled ' + pkg + '\n');
+            bridgeCall('onPackagePersistedChange', pkg, 'remove');
+          } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            emitStderr('pip uninstall error for ' + pkg + ': ' + msg + '\n');
+            return false;
+          }
+        }
+        await emitInstalledPackagesList();
+        return true;
+      }
+      emitStderr('pip: unsupported subcommand "' + sub + '". Use install, list, or uninstall.\n');
+      return false;
+    } catch (err) {
+      emitStderr('pip error: ' + String(err) + '\n');
+      return false;
+    }
+  }
+
+  window.installPackage = async function (packageName) {
+    if (!pyodide) {
+      bridgeCall('onPackageEvent', packageName, 'error', 'Python runtime is not ready yet.');
+      return;
+    }
+    const cleanName = String(packageName || '').trim();
+    if (!cleanName) {
+      bridgeCall('onPackageEvent', '', 'error', 'Package name cannot be empty.');
+      return;
+    }
+    try {
+      bridgeCall('onPackageEvent', cleanName, 'installing', 'Resolving ' + cleanName + ' via micropip...');
+      await ensureMicropip();
+      bridgeCall('onPackageEvent', cleanName, 'installing', 'Downloading & installing ' + cleanName + '...');
+      pyodide.globals.set('__pycraft_pkg__', cleanName);
+      await pyodide.runPythonAsync(`
+import micropip
+await micropip.install(__pycraft_pkg__)
+_patch_matplotlib_if_available()
+`);
+      await emitInstalledPackagesList();
+      bridgeCall('onPackagePersistedChange', cleanName, 'add');
+      bridgeCall('onPackageEvent', cleanName, 'installed', 'Successfully installed ' + cleanName + '.');
+    } catch (err) {
+      bridgeCall('onPackageEvent', cleanName, 'error', formatFriendlyPipError(cleanName, err));
+    }
+  };
+
+  window.uninstallPackage = async function (packageName) {
+    if (!pyodide) return;
+    const cleanName = String(packageName || '').trim();
+    if (!cleanName) return;
+    try {
+      bridgeCall('onPackageEvent', cleanName, 'installing', 'Uninstalling ' + cleanName + '...');
+      await ensureMicropip();
+      pyodide.globals.set('__pycraft_pkg__', cleanName);
+      await pyodide.runPythonAsync(`
+import micropip
+micropip.uninstall(__pycraft_pkg__)
+`);
+      await emitInstalledPackagesList();
+      bridgeCall('onPackagePersistedChange', cleanName, 'remove');
+      bridgeCall('onPackageEvent', cleanName, 'uninstalled', 'Uninstalled ' + cleanName + '.');
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      bridgeCall('onPackageEvent', cleanName, 'error', 'Could not uninstall ' + cleanName + ': ' + msg);
+    }
+  };
+
+  window.restoreSavedPackages = async function (packagesJson) {
+    if (!pyodide) return;
+    try {
+      const pkgs = JSON.parse(packagesJson);
+      if (!Array.isArray(pkgs) || pkgs.length === 0) return;
+      await ensureMicropip();
+      for (let i = 0; i < pkgs.length; i++) {
+        const pkg = String(pkgs[i] || '').trim();
+        if (!pkg) continue;
+        bridgeCall('onPackageEvent', pkg, 'installing', 'Restoring saved package ' + pkg + '...');
+        try {
+          pyodide.globals.set('__pycraft_pkg__', pkg);
+          await pyodide.runPythonAsync(`
+import micropip
+await micropip.install(__pycraft_pkg__)
+_patch_matplotlib_if_available()
+`);
+          bridgeCall('onPackageEvent', pkg, 'installed', 'Restored ' + pkg + '.');
+        } catch (err) {
+          bridgeCall('onPackageEvent', pkg, 'error', 'Could not restore ' + pkg + ': ' + String(err));
+        }
+      }
+      await emitInstalledPackagesList();
+    } catch (_) {}
+  };
+
+  window.refreshInstalledPackages = async function () {
+    await emitInstalledPackagesList();
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    window.initPyodide();
+  });
+})();
+</script>
+</body>
+</html>
