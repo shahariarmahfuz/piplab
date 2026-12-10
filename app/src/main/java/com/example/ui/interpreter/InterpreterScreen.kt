@@ -78,15 +78,15 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.engine.RuntimeStatus
 import com.example.model.TerminalEntry
 import com.example.ui.editor.SmartIndentHelper
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
-import com.example.ui.theme.TerminalInputBarBg
-import com.example.ui.theme.TerminalInputFieldBg
-import com.example.ui.theme.TerminalLiveText
 import kotlinx.coroutines.delay
 
 @Composable
@@ -109,6 +109,7 @@ fun InterpreterScreen(
     val ideColors = LocalIdeColors.current
     val listState = rememberLazyListState()
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -119,20 +120,22 @@ fun InterpreterScreen(
     var cursorVisible by remember { mutableStateOf(true) }
     val isWaitingForInput = pendingInputPrompt != null
 
-    LaunchedEffect(isWaitingForInput) {
+    LaunchedEffect(isWaitingForInput, lifecycleOwner) {
         if (!isWaitingForInput) {
             cursorVisible = false
             return@LaunchedEffect
         }
-        cursorVisible = true
         try {
             focusRequester.requestFocus()
             keyboardController?.show()
         } catch (_: Exception) {
         }
-        while (true) {
-            delay(530L)
-            cursorVisible = !cursorVisible
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            cursorVisible = true
+            while (true) {
+                delay(530L)
+                cursorVisible = !cursorVisible
+            }
         }
     }
 
@@ -144,7 +147,6 @@ fun InterpreterScreen(
         }
     }
 
-    // Auto-indent when entering a multi-line continuation block
     LaunchedEffect(needsMoreInput) {
         if (needsMoreInput && inputField.text.isEmpty()) {
             inputField = TextFieldValue("    ", selection = TextRange(4))
@@ -199,7 +201,6 @@ fun InterpreterScreen(
         // Top Bar
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -271,7 +272,7 @@ fun InterpreterScreen(
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
         // REPL Console Output Stream
         SelectionContainer(
@@ -301,13 +302,13 @@ fun InterpreterScreen(
                                     ) {
                                         append(entry.prompt)
                                     }
-                                    withStyle(SpanStyle(color = TerminalLiveText)) {
+                                    withStyle(SpanStyle(color = ideColors.terminalLiveText)) {
                                         append(entry.command)
                                     }
                                 },
                                 fontFamily = CodeFontFamily,
                                 fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.45f).sp
+                                lineHeight = (fontSizeSp * 1.44f).sp
                             )
                         }
 
@@ -320,7 +321,7 @@ fun InterpreterScreen(
                                         }
                                         withStyle(
                                             SpanStyle(
-                                                color = TerminalLiveText,
+                                                color = ideColors.terminalLiveText,
                                                 fontWeight = FontWeight.Medium
                                             )
                                         ) {
@@ -337,14 +338,14 @@ fun InterpreterScreen(
                                     },
                                     fontFamily = CodeFontFamily,
                                     fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.45f).sp
+                                    lineHeight = (fontSizeSp * 1.44f).sp
                                 )
                             } else {
                                 Text(
                                     text = entry.text.trimEnd('\n'),
                                     fontFamily = CodeFontFamily,
                                     fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.45f).sp,
+                                    lineHeight = (fontSizeSp * 1.44f).sp,
                                     color = ideColors.readyGreen
                                 )
                             }
@@ -353,8 +354,8 @@ fun InterpreterScreen(
                         is TerminalEntry.Stderr -> {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
@@ -391,7 +392,7 @@ fun InterpreterScreen(
                                 withStyle(SpanStyle(color = ideColors.cyanAccent, fontWeight = FontWeight.Bold)) {
                                     append("> ")
                                 }
-                                withStyle(SpanStyle(color = TerminalLiveText, fontWeight = FontWeight.Medium)) {
+                                withStyle(SpanStyle(color = ideColors.terminalLiveText, fontWeight = FontWeight.Medium)) {
                                     append(inputField.text)
                                 }
                                 withStyle(
@@ -405,7 +406,7 @@ fun InterpreterScreen(
                             },
                             fontFamily = CodeFontFamily,
                             fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.45f).sp
+                            lineHeight = (fontSizeSp * 1.44f).sp
                         )
                     }
                 }
@@ -416,10 +417,9 @@ fun InterpreterScreen(
             }
         }
 
-        // Bottom Mobile-Friendly High-Contrast REPL Control + Input Bar
+        // Bottom Mobile-Friendly High-Contrast REPL Control + Input Bar (Light & Dark cohesive)
         Surface(
-            color = TerminalInputBarBg,
-            tonalElevation = 6.dp,
+            color = ideColors.terminalInputBarBackground,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -427,12 +427,11 @@ fun InterpreterScreen(
                     color = if (isWaitingForInput || needsMoreInput) {
                         ideColors.runAmber.copy(alpha = 0.75f)
                     } else {
-                        ideColors.cyanAccent.copy(alpha = 0.45f)
+                        MaterialTheme.colorScheme.outlineVariant
                     },
-                    thickness = 1.5.dp
+                    thickness = 1.dp
                 )
 
-                // Mobile quick controls row: History Up/Down + Tab (4 spaces) + Blank line exec hint
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -444,9 +443,9 @@ fun InterpreterScreen(
                         onClick = { navigateHistory(up = true) },
                         shape = RoundedCornerShape(8.dp),
                         color = ideColors.symbolKeyBackground,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(38.dp)
                             .testTag("repl_history_up")
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
@@ -462,9 +461,9 @@ fun InterpreterScreen(
                         onClick = { navigateHistory(up = false) },
                         shape = RoundedCornerShape(8.dp),
                         color = ideColors.symbolKeyBackground,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(38.dp)
                             .testTag("repl_history_down")
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
@@ -481,10 +480,10 @@ fun InterpreterScreen(
                             inputField = SmartIndentHelper.insertAtCursor(inputField, "    ")
                         },
                         shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(38.dp)
                             .testTag("repl_tab_button")
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
@@ -515,10 +514,10 @@ fun InterpreterScreen(
                                 onSubmitLine("")
                             },
                             shape = RoundedCornerShape(8.dp),
-                            color = ideColors.runAmber.copy(alpha = 0.18f),
-                            border = BorderStroke(1.dp, ideColors.runAmber.copy(alpha = 0.6f)),
+                            color = ideColors.playGreen.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, ideColors.playGreen.copy(alpha = 0.55f)),
                             modifier = Modifier
-                                .height(40.dp)
+                                .height(38.dp)
                                 .testTag("repl_run_block_button")
                         ) {
                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
@@ -527,14 +526,13 @@ fun InterpreterScreen(
                                     fontFamily = CodeFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,
-                                    color = ideColors.runAmber
+                                    color = ideColors.playGreen
                                 )
                             }
                         }
                     }
                 }
 
-                // Active Prompt + High-Contrast Input Box + Send
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -569,13 +567,13 @@ fun InterpreterScreen(
                                 },
                                 fontFamily = CodeFontFamily,
                                 fontSize = 13.sp,
-                                color = Color(0xFF9AA5B8)
+                                color = ideColors.terminalPlaceholderText
                             )
                         },
                         textStyle = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = CodeFontFamily,
                             fontSize = 15.sp,
-                            color = TerminalLiveText
+                            color = ideColors.terminalLiveText
                         ),
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
@@ -587,14 +585,14 @@ fun InterpreterScreen(
                             onSend = { executeSend() },
                             onDone = { executeSend() }
                         ),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TerminalLiveText,
-                            unfocusedTextColor = TerminalLiveText,
-                            focusedContainerColor = TerminalInputFieldBg,
-                            unfocusedContainerColor = TerminalInputFieldBg,
+                            focusedTextColor = ideColors.terminalLiveText,
+                            unfocusedTextColor = ideColors.terminalLiveText,
+                            focusedContainerColor = ideColors.terminalInputFieldBackground,
+                            unfocusedContainerColor = ideColors.terminalInputFieldBackground,
                             focusedBorderColor = ideColors.runAmber,
-                            unfocusedBorderColor = ideColors.cyanAccent.copy(alpha = 0.5f),
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                             cursorColor = ideColors.runAmber
                         ),
                         modifier = Modifier
@@ -607,8 +605,8 @@ fun InterpreterScreen(
                         onClick = { executeSend() },
                         enabled = !isEvaluating || isWaitingForInput,
                         colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = ideColors.runAmber,
-                            contentColor = ideColors.onRunAmber
+                            containerColor = ideColors.playGreen,
+                            contentColor = ideColors.onPlayGreen
                         ),
                         modifier = Modifier
                             .size(48.dp)
@@ -639,7 +637,7 @@ private fun ReplInlineChartCard(base64Png: String) {
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth()
         ) {
             Image(

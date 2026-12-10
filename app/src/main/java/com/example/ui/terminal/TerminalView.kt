@@ -2,9 +2,11 @@ package com.example.ui.terminal
 
 import android.graphics.BitmapFactory
 import android.util.Base64
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +36,18 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -80,14 +90,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.engine.RuntimeStatus
+import com.example.model.ErrorDiagnosis
 import com.example.model.TerminalEntry
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
-import com.example.ui.theme.TerminalInputBarBg
-import com.example.ui.theme.TerminalInputFieldBg
-import com.example.ui.theme.TerminalLiveText
 import kotlinx.coroutines.delay
 
 @Composable
@@ -97,18 +108,24 @@ fun TerminalView(
     pendingInputPrompt: String?,
     lastExecutionMs: Long?,
     lastRunSuccess: Boolean?,
+    errorDiagnosis: ErrorDiagnosis? = null,
+    installingPackage: String? = null,
     isOverlayMode: Boolean,
     fontSizeSp: Int,
     onBackToEditor: () -> Unit,
     onClear: () -> Unit,
     onRunAgain: () -> Unit,
-    onStopResetRuntime: () -> Unit,
+    onStopExecution: () -> Unit,
+    onResetRuntime: () -> Unit,
     onSubmitInput: (String) -> Unit,
+    onJumpToLine: (Int) -> Unit = {},
+    onInstallMissingPackage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val ideColors = LocalIdeColors.current
     val listState = rememberLazyListState()
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val isRunning = runtimeStatus == RuntimeStatus.RUNNING || runtimeStatus == RuntimeStatus.WAITING_INPUT
     val isWaitingForInput = pendingInputPrompt != null
@@ -117,22 +134,25 @@ fun TerminalView(
     var liveInputText by remember(pendingInputPrompt) { mutableStateOf("") }
     var cursorVisible by remember { mutableStateOf(true) }
 
-    LaunchedEffect(isWaitingForInput) {
+    // Lifecycle-aware cursor blink: automatically pauses when app is backgrounded (0 background CPU)
+    LaunchedEffect(isWaitingForInput, lifecycleOwner) {
         if (!isWaitingForInput) {
             liveInputText = ""
             cursorVisible = false
             return@LaunchedEffect
         }
-        cursorVisible = true
-        while (true) {
-            delay(530L)
-            cursorVisible = !cursorVisible
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            cursorVisible = true
+            while (true) {
+                delay(530L)
+                cursorVisible = !cursorVisible
+            }
         }
     }
 
     // Auto-scroll to bottom anchor on new output, input() start, keyboard open, and every keystroke
     val lastEntrySignature = entries.lastOrNull()
-    LaunchedEffect(entries.size, lastEntrySignature, pendingInputPrompt, liveInputText, imeBottomPx) {
+    LaunchedEffect(entries.size, lastEntrySignature, pendingInputPrompt, liveInputText, imeBottomPx, errorDiagnosis) {
         val total = listState.layoutInfo.totalItemsCount
         if (total > 0) {
             listState.scrollToItem(total - 1)
@@ -154,10 +174,9 @@ fun TerminalView(
                 }
             )
     ) {
-        // Terminal Header Bar
+        // Minimal Material 3 Terminal Header Bar
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -229,7 +248,7 @@ fun TerminalView(
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = if (ok) {
-                            ideColors.readyGreen.copy(alpha = 0.16f)
+                            ideColors.playGreen.copy(alpha = 0.14f)
                         } else {
                             MaterialTheme.colorScheme.errorContainer
                         }
@@ -238,7 +257,7 @@ fun TerminalView(
                             text = "${lastExecutionMs} ms",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (ok) ideColors.readyGreen else MaterialTheme.colorScheme.error,
+                            color = if (ok) ideColors.playGreen else MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                         )
                     }
@@ -246,27 +265,53 @@ fun TerminalView(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                if (isOverlayMode && !isRunning) {
-                    IconButton(
+                // Primary Run / Instant Stop button
+                if (isRunning) {
+                    FilledIconButton(
+                        onClick = onStopExecution,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = ideColors.stopRed,
+                            contentColor = ideColors.onStopRed
+                        ),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .testTag("terminal_stop_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = stringResource(R.string.cd_stop_runtime),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                } else {
+                    FilledIconButton(
                         onClick = onRunAgain,
-                        modifier = Modifier.testTag("terminal_rerun_button")
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = ideColors.playGreen,
+                            contentColor = ideColors.onPlayGreen
+                        ),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .testTag("terminal_rerun_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,
                             contentDescription = stringResource(R.string.cd_run_code),
-                            tint = ideColors.runAmber
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
 
+                Spacer(modifier = Modifier.width(4.dp))
+
                 IconButton(
-                    onClick = onStopResetRuntime,
+                    onClick = onResetRuntime,
                     modifier = Modifier.testTag("stop_reset_runtime_button")
                 ) {
                     Icon(
-                        imageVector = if (isRunning) Icons.Rounded.StopCircle else Icons.Rounded.RestartAlt,
-                        contentDescription = stringResource(R.string.cd_stop_runtime),
-                        tint = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        imageVector = Icons.Rounded.RestartAlt,
+                        contentDescription = stringResource(R.string.cd_reset_runtime),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -347,22 +392,21 @@ fun TerminalView(
                                     text = "${entry.prompt}${entry.command}",
                                     fontFamily = CodeFontFamily,
                                     fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.48f).sp,
+                                    lineHeight = (fontSizeSp * 1.44f).sp,
                                     color = ideColors.runAmber
                                 )
                             }
 
                             is TerminalEntry.Stdout -> {
                                 if (isLast && isWaitingForInput) {
-                                    // Mirror live typed characters directly inline after active prompt
                                     Text(
                                         text = buildAnnotatedString {
-                                            withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
+                                            withStyle(SpanStyle(color = ideColors.terminalLiveText)) {
                                                 append(entry.text)
                                             }
                                             withStyle(
                                                 SpanStyle(
-                                                    color = TerminalLiveText,
+                                                    color = ideColors.terminalLiveText,
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             ) {
@@ -379,7 +423,7 @@ fun TerminalView(
                                         },
                                         fontFamily = CodeFontFamily,
                                         fontSize = fontSizeSp.sp,
-                                        lineHeight = (fontSizeSp * 1.48f).sp,
+                                        lineHeight = (fontSizeSp * 1.44f).sp,
                                         modifier = Modifier.testTag("terminal_live_inline_echo")
                                     )
                                 } else {
@@ -387,8 +431,8 @@ fun TerminalView(
                                         text = entry.text,
                                         fontFamily = CodeFontFamily,
                                         fontSize = fontSizeSp.sp,
-                                        lineHeight = (fontSizeSp * 1.48f).sp,
-                                        color = MaterialTheme.colorScheme.onBackground
+                                        lineHeight = (fontSizeSp * 1.44f).sp,
+                                        color = ideColors.terminalLiveText
                                     )
                                 }
                             }
@@ -396,10 +440,10 @@ fun TerminalView(
                             is TerminalEntry.Stderr -> {
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f),
                                     border = BorderStroke(
                                         1.dp,
-                                        MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
                                     ),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -407,7 +451,7 @@ fun TerminalView(
                                         text = entry.text.trimEnd(),
                                         fontFamily = CodeFontFamily,
                                         fontSize = (fontSizeSp - 1).coerceAtLeast(11).sp,
-                                        lineHeight = (fontSizeSp * 1.44f).sp,
+                                        lineHeight = (fontSizeSp * 1.42f).sp,
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                         modifier = Modifier.padding(12.dp)
                                     )
@@ -434,7 +478,7 @@ fun TerminalView(
                         }
                     }
 
-                    // Fallback inline echo when input() has an empty prompt (no trailing Stdout entry)
+                    // Fallback inline echo when input() has an empty prompt
                     if (isWaitingForInput && !lastIsStdout) {
                         item(key = "terminal_live_fallback_echo") {
                             Text(
@@ -449,7 +493,7 @@ fun TerminalView(
                                     }
                                     withStyle(
                                         SpanStyle(
-                                            color = TerminalLiveText,
+                                            color = ideColors.terminalLiveText,
                                             fontWeight = FontWeight.Medium
                                         )
                                     ) {
@@ -466,7 +510,7 @@ fun TerminalView(
                                 },
                                 fontFamily = CodeFontFamily,
                                 fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.48f).sp,
+                                lineHeight = (fontSizeSp * 1.44f).sp,
                                 modifier = Modifier.testTag("terminal_live_inline_echo")
                             )
                         }
@@ -474,10 +518,22 @@ fun TerminalView(
 
                     // Bottom anchor guarantees multi-line stdout scrolls all the way to the last line
                     item(key = "terminal_bottom_anchor") {
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
             }
+        }
+
+        // Collapsible Smart Error Doctor Card (100% offline, shown on script failure)
+        if (!isRunning && errorDiagnosis != null) {
+            SmartErrorDoctorCard(
+                diagnosis = errorDiagnosis,
+                isInstallingPackage = installingPackage != null,
+                installingPackageName = installingPackage,
+                onJumpToLine = onJumpToLine,
+                onInstallMissingPackage = onInstallMissingPackage,
+                onReRun = onRunAgain
+            )
         }
 
         // Always-Visible High-Contrast Sticky Input Bar directly above the Android soft keyboard
@@ -497,6 +553,168 @@ fun TerminalView(
 }
 
 @Composable
+private fun SmartErrorDoctorCard(
+    diagnosis: ErrorDiagnosis,
+    isInstallingPackage: Boolean,
+    installingPackageName: String?,
+    onJumpToLine: (Int) -> Unit,
+    onInstallMissingPackage: (String) -> Unit,
+    onReRun: () -> Unit
+) {
+    val ideColors = LocalIdeColors.current
+    var expanded by remember(diagnosis) { mutableStateOf(true) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("smart_error_doctor_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
+                thickness = 1.dp
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoFixHigh,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.error_doctor_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Text(
+                        text = diagnosis.errorType,
+                        fontFamily = CodeFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                    contentDescription = "Toggle error doctor",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = diagnosis.friendlyExplanation,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (diagnosis.failingLine != null) {
+                            OutlinedButton(
+                                onClick = { onJumpToLine(diagnosis.failingLine) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .testTag("error_doctor_jump_line")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MyLocation,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Jump to Line ${diagnosis.failingLine}",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+
+                        if (diagnosis.installablePackage != null) {
+                            val pkg = diagnosis.installablePackage
+                            val installingThis = isInstallingPackage && installingPackageName.equals(pkg, ignoreCase = true)
+                            Button(
+                                onClick = { onInstallMissingPackage(pkg) },
+                                enabled = !isInstallingPackage,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ideColors.playGreen,
+                                    contentColor = ideColors.onPlayGreen
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .testTag("error_doctor_install_pkg")
+                            ) {
+                                if (installingThis) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = ideColors.onPlayGreen
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Installing...", style = MaterialTheme.typography.labelLarge)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Install $pkg", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        } else {
+                            TextButton(
+                                onClick = onReRun,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = ideColors.playGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Re-Run", color = ideColors.playGreen)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InlineMatplotlibCard(base64Png: String) {
     val bitmap = remember(base64Png) {
         try {
@@ -511,7 +729,7 @@ private fun InlineMatplotlibCard(base64Png: String) {
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("matplotlib_chart_card")
@@ -557,8 +775,7 @@ private fun InteractiveInputBar(
     }
 
     Surface(
-        color = TerminalInputBarBg,
-        tonalElevation = 8.dp,
+        color = ideColors.terminalInputBarBackground,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("terminal_sticky_input_bar")
@@ -586,7 +803,7 @@ private fun InteractiveInputBar(
                         text = prompt.trim(),
                         fontFamily = CodeFontFamily,
                         fontSize = 12.sp,
-                        color = TerminalLiveText.copy(alpha = 0.85f),
+                        color = ideColors.terminalLiveText.copy(alpha = 0.85f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -617,14 +834,14 @@ private fun InteractiveInputBar(
                             text = stringResource(R.string.terminal_input_placeholder),
                             fontFamily = CodeFontFamily,
                             fontSize = 14.sp,
-                            color = Color(0xFF9AA5B8)
+                            color = ideColors.terminalPlaceholderText
                         )
                     },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = CodeFontFamily,
                         fontSize = 15.sp,
-                        color = TerminalLiveText
+                        color = ideColors.terminalLiveText
                     ),
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.None,
@@ -636,14 +853,14 @@ private fun InteractiveInputBar(
                         onSend = { onSubmit() },
                         onDone = { onSubmit() }
                     ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TerminalLiveText,
-                        unfocusedTextColor = TerminalLiveText,
-                        focusedContainerColor = TerminalInputFieldBg,
-                        unfocusedContainerColor = TerminalInputFieldBg,
+                        focusedTextColor = ideColors.terminalLiveText,
+                        unfocusedTextColor = ideColors.terminalLiveText,
+                        focusedContainerColor = ideColors.terminalInputFieldBackground,
+                        unfocusedContainerColor = ideColors.terminalInputFieldBackground,
                         focusedBorderColor = ideColors.runAmber,
-                        unfocusedBorderColor = ideColors.cyanAccent.copy(alpha = 0.55f),
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                         cursorColor = ideColors.runAmber
                     ),
                     modifier = Modifier
@@ -655,8 +872,8 @@ private fun InteractiveInputBar(
                 FilledIconButton(
                     onClick = onSubmit,
                     colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = ideColors.runAmber,
-                        contentColor = ideColors.onRunAmber
+                        containerColor = ideColors.playGreen,
+                        contentColor = ideColors.onPlayGreen
                     ),
                     modifier = Modifier
                         .size(48.dp)

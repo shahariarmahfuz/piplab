@@ -110,14 +110,21 @@ object SmartAutoPairEngine {
             }
         }
 
-        // Case 3: Pure single-character Backspace at collapsed cursor -> Smart Pair Deletion
-        if (autoCloseEnabled && previous.selection.collapsed && current.selection.collapsed && newText.length == oldText.length - 1) {
+        // Case 3: Pure single-character Backspace at collapsed cursor -> Smart Pair Deletion & Smart Indent Dedent
+        if (previous.selection.collapsed && current.selection.collapsed && newText.length == oldText.length - 1) {
             val oldCursor = previous.selection.start
-            if (oldCursor in 1 until oldText.length && current.selection.start == oldCursor - 1) {
+            if (oldCursor in 1..oldText.length && current.selection.start == oldCursor - 1) {
                 val matchesBackspace = oldText.regionMatches(0, newText, 0, oldCursor - 1) &&
                     oldText.regionMatches(oldCursor, newText, oldCursor - 1, oldText.length - oldCursor)
                 if (matchesBackspace) {
-                    return applySmartBackspace(previous, current, oldCursor)
+                    // 3a. Delete full tab-stop indent when backspacing inside leading spaces
+                    SmartIndentHelper.applySmartIndentBackspace(previous, current, tabSize)?.let {
+                        return it
+                    }
+                    // 3b. Empty bracket/quote pair deletion
+                    if (autoCloseEnabled && oldCursor < oldText.length) {
+                        return applySmartBackspace(previous, current, oldCursor)
+                    }
                 }
             }
         }

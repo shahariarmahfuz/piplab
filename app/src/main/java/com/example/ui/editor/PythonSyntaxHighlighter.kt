@@ -1,5 +1,6 @@
 package com.example.ui.editor
 
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -7,7 +8,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import com.example.ui.theme.SyntaxColors
+import androidx.compose.ui.text.style.TextDecoration
+import com.example.ui.theme.OneDarkSyntaxPalette
+import com.example.ui.theme.SyntaxPalette
 
 object PythonSyntaxHighlighter {
 
@@ -31,7 +34,8 @@ object PythonSyntaxHighlighter {
         "range", "repr", "reversed", "round", "set", "setattr", "slice",
         "sorted", "staticmethod", "str", "sum", "super", "tuple", "type",
         "vars", "zip", "Exception", "ValueError", "TypeError", "KeyError",
-        "IndexError", "RuntimeError", "ZeroDivisionError", "ImportError"
+        "IndexError", "RuntimeError", "ZeroDivisionError", "ImportError",
+        "ModuleNotFoundError", "SyntaxError", "IndentationError", "NameError"
     )
 
     private val OPERATORS = setOf(
@@ -39,48 +43,80 @@ object PythonSyntaxHighlighter {
         ':', '(', ')', '[', ']', '{', '}'
     )
 
-    private val keywordStyle = SpanStyle(color = SyntaxColors.Keyword, fontWeight = FontWeight.SemiBold)
-    private val builtinStyle = SpanStyle(color = SyntaxColors.Builtin)
-    private val functionStyle = SpanStyle(color = SyntaxColors.Function)
-    private val stringStyle = SpanStyle(color = SyntaxColors.String)
-    private val numberStyle = SpanStyle(color = SyntaxColors.Number)
-    private val commentStyle = SpanStyle(color = SyntaxColors.Comment, fontStyle = FontStyle.Italic)
-    private val decoratorStyle = SpanStyle(color = SyntaxColors.Decorator, fontWeight = FontWeight.Medium)
-    private val operatorStyle = SpanStyle(color = SyntaxColors.Operator)
-
-    fun highlight(code: String): AnnotatedString {
+    /**
+     * Highlights Python code using the active theme's [palette].
+     * When [viewportCharRange] is provided, restricts tokenization strictly to the visible
+     * viewport character slice (expanded to full line boundaries) to save CPU and battery on large files.
+     */
+    fun highlight(
+        code: String,
+        palette: SyntaxPalette = OneDarkSyntaxPalette,
+        viewportCharRange: IntRange? = null,
+        errorLine: Int? = null,
+        errorColor: Color? = null
+    ): AnnotatedString {
         if (code.isEmpty()) return AnnotatedString("")
+
+        val keywordStyle = SpanStyle(color = palette.keyword, fontWeight = FontWeight.SemiBold)
+        val builtinStyle = SpanStyle(color = palette.builtin)
+        val functionStyle = SpanStyle(color = palette.function)
+        val stringStyle = SpanStyle(color = palette.string)
+        val numberStyle = SpanStyle(color = palette.number)
+        val commentStyle = SpanStyle(color = palette.comment, fontStyle = FontStyle.Italic)
+        val decoratorStyle = SpanStyle(color = palette.decorator, fontWeight = FontWeight.Medium)
+        val operatorStyle = SpanStyle(color = palette.operator)
+
         val builder = AnnotatedString.Builder(code)
         val n = code.length
-        var i = 0
+
+        // Compute bounded scan window (expanded to whole line boundaries)
+        val scanStart = if (viewportCharRange != null) {
+            val raw = viewportCharRange.first.coerceIn(0, n)
+            if (raw == 0) 0 else {
+                val nl = code.lastIndexOf('\n', startIndex = (raw - 1).coerceAtLeast(0))
+                if (nl < 0) 0 else nl + 1
+            }
+        } else {
+            0
+        }
+
+        val scanEnd = if (viewportCharRange != null) {
+            val raw = viewportCharRange.last.coerceIn(scanStart, n)
+            val nl = code.indexOf('\n', startIndex = raw)
+            if (nl < 0) n else nl
+        } else {
+            n
+        }
+
+        var i = scanStart
         var prevKeyword = ""
 
-        while (i < n) {
+        while (i < scanEnd) {
             val ch = code[i]
 
             // 1. Line Comment
             if (ch == '#') {
                 val start = i
-                while (i < n && code[i] != '\n') i++
+                while (i < scanEnd && code[i] != '\n') i++
                 builder.addStyle(commentStyle, start, i)
                 continue
             }
 
             // 2. String prefix (f, r, b, u, fr, rf, br, rb) followed by quote
             if ((ch == 'f' || ch == 'F' || ch == 'r' || ch == 'R' || ch == 'b' || ch == 'B' || ch == 'u' || ch == 'U') &&
-                i + 1 < n
+                i + 1 < scanEnd
             ) {
                 val next = code[i + 1]
                 val prefixLen = when {
                     next == '"' || next == '\'' -> 1
                     (next == 'f' || next == 'F' || next == 'r' || next == 'R' || next == 'b' || next == 'B') &&
-                        i + 2 < n && (code[i + 2] == '"' || code[i + 2] == '\'') -> 2
+                        i + 2 < scanEnd && (code[i + 2] == '"' || code[i + 2] == '\'') -> 2
                     else -> 0
                 }
                 if (prefixLen > 0) {
                     val start = i
                     i += prefixLen
-                    i = scanString(code, i)
+                    i = scanString(code, i, scanEnd)
                     builder.addStyle(stringStyle, start, i)
                     prevKeyword = ""
                     continue
@@ -90,7 +126,7 @@ object PythonSyntaxHighlighter {
             // 3. String literal (single, double, or triple quoted)
             if (ch == '"' || ch == '\'') {
                 val start = i
-                i = scanString(code, i)
+                i = scanString(code, i, scanEnd)
                 builder.addStyle(stringStyle, start, i)
                 prevKeyword = ""
                 continue
@@ -100,24 +136,24 @@ object PythonSyntaxHighlighter {
             if (ch == '@') {
                 val start = i
                 i++
-                while (i < n && (code[i].isLetterOrDigit() || code[i] == '_' || code[i] == '.')) i++
+                while (i < scanEnd && (code[i].isLetterOrDigit() || code[i] == '_' || code[i] == '.')) i++
                 builder.addStyle(decoratorStyle, start, i)
                 prevKeyword = ""
                 continue
             }
 
             // 5. Numeric literal
-            if (ch.isDigit() || (ch == '.' && i + 1 < n && code[i + 1].isDigit())) {
+            if (ch.isDigit() || (ch == '.' && i + 1 < scanEnd && code[i + 1].isDigit())) {
                 val start = i
-                if (ch == '0' && i + 1 < n && (code[i + 1] == 'x' || code[i + 1] == 'X' || code[i + 1] == 'b' || code[i + 1] == 'B' || code[i + 1] == 'o' || code[i + 1] == 'O')) {
+                if (ch == '0' && i + 1 < scanEnd && (code[i + 1] == 'x' || code[i + 1] == 'X' || code[i + 1] == 'b' || code[i + 1] == 'B' || code[i + 1] == 'o' || code[i + 1] == 'O')) {
                     i += 2
-                    while (i < n && (code[i].isLetterOrDigit() || code[i] == '_')) i++
+                    while (i < scanEnd && (code[i].isLetterOrDigit() || code[i] == '_')) i++
                 } else {
-                    while (i < n && (code[i].isDigit() || code[i] == '_' || code[i] == '.')) i++
-                    if (i < n && (code[i] == 'e' || code[i] == 'E')) {
+                    while (i < scanEnd && (code[i].isDigit() || code[i] == '_' || code[i] == '.')) i++
+                    if (i < scanEnd && (code[i] == 'e' || code[i] == 'E')) {
                         i++
-                        if (i < n && (code[i] == '+' || code[i] == '-')) i++
-                        while (i < n && (code[i].isDigit() || code[i] == '_')) i++
+                        if (i < scanEnd && (code[i] == '+' || code[i] == '-')) i++
+                        while (i < scanEnd && (code[i].isDigit() || code[i] == '_')) i++
                     }
                 }
                 builder.addStyle(numberStyle, start, i)
@@ -128,7 +164,7 @@ object PythonSyntaxHighlighter {
             // 6. Identifiers, Keywords, Builtins, Functions, Classes
             if (ch.isLetter() || ch == '_') {
                 val start = i
-                while (i < n && (code[i].isLetterOrDigit() || code[i] == '_')) i++
+                while (i < scanEnd && (code[i].isLetterOrDigit() || code[i] == '_')) i++
                 val word = code.substring(start, i)
 
                 when {
@@ -154,8 +190,8 @@ object PythonSyntaxHighlighter {
                     }
                     else -> {
                         var look = i
-                        while (look < n && code[look] == ' ') look++
-                        if (look < n && code[look] == '(') {
+                        while (look < scanEnd && code[look] == ' ') look++
+                        if (look < scanEnd && code[look] == '(') {
                             builder.addStyle(functionStyle, start, i)
                         }
                         prevKeyword = ""
@@ -178,29 +214,67 @@ object PythonSyntaxHighlighter {
             i++
         }
 
+        // Apply crisp red underline on syntax error line if present
+        if (errorLine != null && errorLine >= 1 && errorColor != null) {
+            val lineRange = findLineCharRange(code, errorLine)
+            if (lineRange != null && lineRange.first < lineRange.last) {
+                val trimStart = (lineRange.first until lineRange.last)
+                    .firstOrNull { !code[it].isWhitespace() } ?: lineRange.first
+                if (trimStart < lineRange.last) {
+                    builder.addStyle(
+                        SpanStyle(
+                            textDecoration = TextDecoration.Underline,
+                            background = errorColor.copy(alpha = 0.14f)
+                        ),
+                        trimStart,
+                        lineRange.last
+                    )
+                }
+            }
+        }
+
         return builder.toAnnotatedString()
     }
 
-    private fun scanString(code: String, startIndex: Int): Int {
-        val n = code.length
+    private fun findLineCharRange(code: String, targetLine1Based: Int): IntRange? {
+        var currentLine = 1
+        var lineStart = 0
+        for (idx in code.indices) {
+            if (currentLine == targetLine1Based) {
+                val nl = code.indexOf('\n', startIndex = lineStart)
+                val lineEnd = if (nl < 0) code.length else nl
+                return lineStart..lineEnd
+            }
+            if (code[idx] == '\n') {
+                currentLine++
+                lineStart = idx + 1
+            }
+        }
+        if (currentLine == targetLine1Based && lineStart <= code.length) {
+            return lineStart..code.length
+        }
+        return null
+    }
+
+    private fun scanString(code: String, startIndex: Int, limit: Int): Int {
         val quote = code[startIndex]
-        val isTriple = startIndex + 2 < n && code[startIndex + 1] == quote && code[startIndex + 2] == quote
+        val isTriple = startIndex + 2 < limit && code[startIndex + 1] == quote && code[startIndex + 2] == quote
         if (isTriple) {
             var i = startIndex + 3
-            while (i < n) {
+            while (i < limit) {
                 if (code[i] == '\\') {
                     i += 2
                     continue
                 }
-                if (i + 2 < n && code[i] == quote && code[i + 1] == quote && code[i + 2] == quote) {
+                if (i + 2 < limit && code[i] == quote && code[i + 1] == quote && code[i + 2] == quote) {
                     return i + 3
                 }
                 i++
             }
-            return n
+            return limit
         } else {
             var i = startIndex + 1
-            while (i < n) {
+            while (i < limit) {
                 if (code[i] == '\\') {
                     i += 2
                     continue
@@ -213,15 +287,27 @@ object PythonSyntaxHighlighter {
                 }
                 i++
             }
-            return n
+            return limit
         }
     }
 }
 
-class PythonVisualTransformation : VisualTransformation {
+/**
+ * Zero-recomputation VisualTransformation backed by asynchronously debounced,
+ * viewport-restricted highlighted text computed off the main UI thread.
+ */
+class CachedPythonVisualTransformation(
+    private val getCachedHighlight: () -> AnnotatedString?
+) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
+        val cached = getCachedHighlight()
+        val output = if (cached != null && cached.text == text.text) {
+            cached
+        } else {
+            text
+        }
         return TransformedText(
-            text = PythonSyntaxHighlighter.highlight(text.text),
+            text = output,
             offsetMapping = OffsetMapping.Identity
         )
     }

@@ -2,6 +2,12 @@ package com.example.model
 
 import java.util.UUID
 
+enum class AppThemeMode {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
 data class PyFile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -14,7 +20,8 @@ data class EditorSettings(
     val tabSize: Int = 4,
     val wordWrap: Boolean = false,
     val amoledBlack: Boolean = false,
-    val autoClosePairs: Boolean = true
+    val autoClosePairs: Boolean = true,
+    val themeMode: AppThemeMode = AppThemeMode.DARK
 )
 
 enum class ActiveScreen {
@@ -33,6 +40,88 @@ data class QuickPackageInfo(
     val name: String,
     val summary: String,
     val category: String
+)
+
+data class SyntaxDiagnostic(
+    val line: Int,
+    val column: Int = 1,
+    val message: String,
+    val errorType: String = "SyntaxError"
+)
+
+data class ErrorDiagnosis(
+    val errorType: String,
+    val rawMessage: String,
+    val friendlyExplanation: String,
+    val failingLine: Int?,
+    val failingFile: String?,
+    val missingModule: String? = null,
+    val installablePackage: String? = null
+)
+
+sealed interface ImportHint {
+    val id: String
+    val moduleName: String
+
+    data class AddStdlibImport(
+        override val moduleName: String
+    ) : ImportHint {
+        override val id: String = "add_import_$moduleName"
+    }
+
+    data class InstallThirdPartyPackage(
+        override val moduleName: String,
+        val pipPackageName: String
+    ) : ImportHint {
+        override val id: String = "install_pkg_$pipPackageName"
+    }
+}
+
+enum class CompletionKind {
+    KEYWORD,
+    BUILTIN,
+    FUNCTION,
+    CLASS,
+    VARIABLE,
+    MODULE
+}
+
+data class CompletionItem(
+    val label: String,
+    val insertText: String,
+    val kind: CompletionKind,
+    val detail: String = "",
+    val cursorBackOffset: Int = 0
+)
+
+enum class SymbolKind {
+    CLASS,
+    FUNCTION,
+    METHOD
+}
+
+data class CodeSymbol(
+    val name: String,
+    val signature: String,
+    val lineNumber: Int,
+    val kind: SymbolKind,
+    val indentLevel: Int = 0
+)
+
+data class QuickDocEntry(
+    val symbol: String,
+    val signature: String,
+    val summary: String,
+    val example: String,
+    val category: String
+)
+
+data class CodeSnippet(
+    val id: String,
+    val title: String,
+    val description: String,
+    val template: String,
+    val cursorMarker: String = ""
 )
 
 sealed interface TerminalEntry {

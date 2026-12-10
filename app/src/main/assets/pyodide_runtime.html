@@ -17,6 +17,8 @@
   let pendingInputResolver = null;
   let isExecuting = false;
   let activeChannel = 'runner'; // 'runner' | 'repl' | 'shell'
+  let abortRequested = false;
+  const syncedFileCache = Object.create(null);
 
   function bridgeCall(method, ...args) {
     try {
@@ -75,11 +77,24 @@
   };
 
   window.__pycraft_fs_sync__ = function (action, name, content) {
+    if (action === 'delete') {
+      delete syncedFileCache[String(name)];
+    } else if (action === 'upsert') {
+      syncedFileCache[String(name)] = String(content || '');
+    }
     bridgeCall('onWorkspaceFileSynced', String(action), String(name), String(content || ''));
+  };
+
+  window.__pycraft_is_abort_requested__ = function () {
+    return abortRequested;
   };
 
   window.__pycraft_async_input__ = function (promptText) {
     return new Promise((resolve) => {
+      if (abortRequested) {
+        resolve(null);
+        return;
+      }
       pendingInputResolver = resolve;
       const p = String(promptText || '');
       if (activeChannel === 'repl') {
@@ -93,6 +108,7 @@
   };
 
   window.__pycraft_sync_prompt__ = function (promptText) {
+    if (abortRequested) return null;
     return window.prompt(activeChannel + '::' + String(promptText || ''), '');
   };
 
@@ -114,6 +130,7 @@
 
   const BOOTSTRAP_PYTHON = `
 import ast
+import asyncio
 import builtins
 import codeop
 import importlib
@@ -127,7 +144,24 @@ import sys
 import traceback
 import js
 
+# Storage & performance optimizations: never emit .pyc / __pycache__ files
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+os.environ["PIP_NO_CACHE_DIR"] = "1"
 os.environ["MPLBACKEND"] = "Agg"
+sys.dont_write_bytecode = True
+
+def _prune_bloated_stdlib_once():
+    # Safely trim unused desktop/test stdlib directories in Emscripten FS if present
+    stdlib_root = f"/lib/python{sys.version_info.major}.{sys.version_info.minor}"
+    for subdir in ("test", "idlelib", "turtledemo", "tkinter", "ensurepip"):
+        target = os.path.join(stdlib_root, subdir)
+        try:
+            if os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+        except Exception:
+            pass
+
+_prune_bloated_stdlib_once()
 
 class _PyCraftStream:
     def __init__(self, writer_fn):
@@ -151,12 +185,71 @@ class _PyCraftStream:
 sys.stdout = _PyCraftStream(js.__pycraft_stdout__)
 sys.stderr = _PyCraftStream(js.__pycraft_stderr__)
 
+__pycraft_current_task__ = None
+__pycraft_tick_counter__ = 0
+
+async def __pycraft_tick__():
+    global __pycraft_tick_counter__
+    __pycraft_tick_counter__ += 1
+    if js.__pycraft_is_abort_requested__():
+        raise KeyboardInterrupt("Execution stopped by user")
+    if (__pycraft_tick_counter__ & 1023) == 0:
+        await asyncio.sleep(0)
+        if js.__pycraft_is_abort_requested__():
+            raise KeyboardInterrupt("Execution stopped by user")
+
+def __pycraft_cancel_active_task__():
+    global __pycraft_current_task__
+    t = __pycraft_current_task__
+    if t is not None and not t.done():
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+def __pycraft_clean_temp__():
+    for root_dir in ("/tmp", "/home/pyodide"):
+        if not os.path.isdir(root_dir):
+            continue
+        if root_dir == "/tmp":
+            for entry in os.listdir(root_dir):
+                full = os.path.join(root_dir, entry)
+                try:
+                    if os.path.isdir(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        os.remove(full)
+                except Exception:
+                    pass
+        else:
+            for dirpath, dirnames, _ in os.walk(root_dir):
+                for d in list(dirnames):
+                    if d == "__pycache__":
+                        shutil.rmtree(os.path.join(dirpath, d), ignore_errors=True)
+                        dirnames.remove(d)
+
+def __pycraft_check_syntax__(code):
+    try:
+        ast.parse(code, filename="editor.py")
+        return ""
+    except SyntaxError as e:
+        return json.dumps({
+            "line": int(e.lineno or 1),
+            "column": int(e.offset or 1),
+            "message": str(e.msg or "Invalid syntax"),
+            "errorType": type(e).__name__,
+        })
+    except Exception:
+        return ""
+
 async def __terminal_input__(prompt=""):
+    if js.__pycraft_is_abort_requested__():
+        raise KeyboardInterrupt("Execution stopped by user")
     if prompt is not None and str(prompt) != "":
         sys.stdout.write(str(prompt))
         sys.stdout.flush()
     val = await js.__pycraft_async_input__(str(prompt) if prompt is not None else "")
-    if val is None:
+    if val is None or js.__pycraft_is_abort_requested__():
         raise KeyboardInterrupt("Execution interrupted")
     text = str(val)
     sys.stdout.write(text + "\\n")
@@ -164,11 +257,13 @@ async def __terminal_input__(prompt=""):
     return text
 
 def __sync_fallback_input__(prompt=""):
+    if js.__pycraft_is_abort_requested__():
+        raise KeyboardInterrupt("Execution stopped by user")
     if prompt is not None and str(prompt) != "":
         sys.stdout.write(str(prompt))
         sys.stdout.flush()
     val = js.__pycraft_sync_prompt__(str(prompt) if prompt is not None else "")
-    if val is None:
+    if val is None or js.__pycraft_is_abort_requested__():
         raise KeyboardInterrupt("Execution interrupted")
     text = str(val)
     sys.stdout.write(text + "\\n")
@@ -185,10 +280,23 @@ def __pycraft_import_star__(module_name, level, target_globals):
     for n in names:
         target_globals[n] = getattr(mod, n)
 
+def _make_tick_stmt(ref_node):
+    stmt = ast.Expr(
+        value=ast.Await(
+            value=ast.Call(
+                func=ast.Name(id="__pycraft_tick__", ctx=ast.Load()),
+                args=[],
+                keywords=[],
+            )
+        )
+    )
+    return ast.copy_location(stmt, ref_node)
+
 class _InputAwaitTransformer(ast.NodeTransformer):
-    def __init__(self):
+    def __init__(self, inject_loop_ticks=True):
         super().__init__()
         self._sync_depth = 0
+        self._inject_loop_ticks = inject_loop_ticks
 
     def visit_FunctionDef(self, node):
         self._sync_depth += 1
@@ -213,6 +321,18 @@ class _InputAwaitTransformer(ast.NodeTransformer):
         self._sync_depth = 0
         node = self.generic_visit(node)
         self._sync_depth = prev
+        return node
+
+    def visit_While(self, node):
+        node = self.generic_visit(node)
+        if self._sync_depth == 0 and self._inject_loop_ticks and node.body:
+            node.body.insert(0, _make_tick_stmt(node))
+        return node
+
+    def visit_For(self, node):
+        node = self.generic_visit(node)
+        if self._sync_depth == 0 and self._inject_loop_ticks and node.body:
+            node.body.insert(0, _make_tick_stmt(node))
         return node
 
     def visit_ImportFrom(self, node):
@@ -340,6 +460,7 @@ def _format_clean_traceback(exc):
             'File "<pycraft_runner>"' in line
             or 'in __pycraft_execute__' in line
             or 'in __pycraft_repl_eval__' in line
+            or 'in __pycraft_tick__' in line
             or 'File "<exec>"' in line
         ):
             skip_next_code_line = True
@@ -353,6 +474,8 @@ def _format_clean_traceback(exc):
     return "".join(filtered)
 
 async def __pycraft_execute__(code, filename="main.py", argv=None):
+    global __pycraft_current_task__, __pycraft_tick_counter__
+    __pycraft_tick_counter__ = 0
     _patch_matplotlib_if_available()
     prev_argv = list(sys.argv)
     sys.argv = list(argv) if argv else [filename]
@@ -364,7 +487,7 @@ async def __pycraft_execute__(code, filename="main.py", argv=None):
             sys.stderr.flush()
             return False
 
-        transformer = _InputAwaitTransformer()
+        transformer = _InputAwaitTransformer(inject_loop_ticks=True)
         tree = transformer.visit(tree)
 
         future_imports = []
@@ -415,13 +538,20 @@ async def __pycraft_execute__(code, filename="main.py", argv=None):
             "__builtins__": builtins,
             "__terminal_input__": __terminal_input__,
             "__pycraft_import_star__": __pycraft_import_star__,
+            "__pycraft_tick__": __pycraft_tick__,
         }
 
         try:
             compiled = compile(wrapper_module, filename, "exec")
             exec(compiled, user_globals)
-            await user_globals["__user_main__"]()
+            task = asyncio.create_task(user_globals["__user_main__"]())
+            __pycraft_current_task__ = task
+            await task
             return True
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            sys.stderr.write("KeyboardInterrupt: Execution stopped\\n")
+            sys.stderr.flush()
+            return False
         except BaseException as exc:
             if isinstance(exc, SystemExit):
                 code_val = exc.code
@@ -432,6 +562,8 @@ async def __pycraft_execute__(code, filename="main.py", argv=None):
             sys.stderr.write(_format_clean_traceback(exc))
             sys.stderr.flush()
             return False
+        finally:
+            __pycraft_current_task__ = None
     finally:
         sys.argv = prev_argv
 
@@ -445,6 +577,7 @@ def _new_repl_namespace():
         "__builtins__": builtins,
         "__terminal_input__": __terminal_input__,
         "__pycraft_import_star__": __pycraft_import_star__,
+        "__pycraft_tick__": __pycraft_tick__,
     }
 
 __repl_globals__ = _new_repl_namespace()
@@ -467,7 +600,8 @@ def _repl_display_value(val):
         sys.stdout.flush()
 
 async def __pycraft_repl_eval__(line):
-    global __repl_buffer__
+    global __repl_buffer__, __pycraft_current_task__, __pycraft_tick_counter__
+    __pycraft_tick_counter__ = 0
     _patch_matplotlib_if_available()
 
     in_block = len(__repl_buffer__) > 0
@@ -502,10 +636,9 @@ async def __pycraft_repl_eval__(line):
     if not tree.body:
         return "ok"
 
-    transformer = _InputAwaitTransformer()
+    transformer = _InputAwaitTransformer(inject_loop_ticks=True)
     tree = transformer.visit(tree)
 
-    # If the final statement is a bare expression, display its repr like standard Python REPL
     last_stmt = tree.body[-1]
     if isinstance(last_stmt, ast.Expr):
         display_call = ast.Expr(
@@ -542,12 +675,19 @@ async def __pycraft_repl_eval__(line):
     __repl_globals__["__repl_display_value__"] = _repl_display_value
     __repl_globals__["__terminal_input__"] = __terminal_input__
     __repl_globals__["__pycraft_import_star__"] = __pycraft_import_star__
+    __repl_globals__["__pycraft_tick__"] = __pycraft_tick__
 
     try:
         code_obj = compile(wrapper_mod, "<stdin>", "exec")
         exec(code_obj, __repl_globals__)
-        await __repl_globals__["__repl_exec__"]()
+        task = asyncio.create_task(__repl_globals__["__repl_exec__"]())
+        __pycraft_current_task__ = task
+        await task
         return "ok"
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        sys.stderr.write("KeyboardInterrupt\\n")
+        sys.stderr.flush()
+        return "error"
     except BaseException as exc:
         if isinstance(exc, SystemExit):
             sys.stderr.write(f"SystemExit: {exc.code}\\n")
@@ -556,6 +696,8 @@ async def __pycraft_repl_eval__(line):
         sys.stderr.write(_format_clean_traceback(exc))
         sys.stderr.flush()
         return "error"
+    finally:
+        __pycraft_current_task__ = None
 
 # =========================================================
 # Workspace Shell (Emscripten Virtual Filesystem)
@@ -631,7 +773,7 @@ async def __pycraft_shell_exec__(raw_command):
             "  python <file.py>       Run Python script with full input() support\\n"
             "  python -c \\"<code>\\"     Execute inline Python code\\n"
             "  python --version       Show Python version\\n"
-            "  pip install <pkg>      Install package via micropip\\n"
+            "  pip install <pkg>      Install package (--no-cache-dir enabled)\\n"
             "  pip list               List installed Python packages\\n"
             "  pip uninstall <pkg>    Uninstall package via micropip\\n"
             "  clear                  Clear terminal output\\n"
@@ -865,7 +1007,7 @@ json.dumps(pkgs)
     if (
       lower.includes("can't find a pure python 3 wheel") ||
       lower.includes('no pure python') ||
-      lower.includes('wheel') && lower.includes('not found')
+      (lower.includes('wheel') && lower.includes('not found'))
     ) {
       return (
         'Could not install "' + pkgName + '": No pure-Python 3 wheel or Pyodide WebAssembly build is available. ' +
@@ -878,20 +1020,57 @@ json.dumps(pkgs)
     return 'Failed to install "' + pkgName + '": ' + msg;
   }
 
+  // Delta-only sync: only writes files whose contents changed since last sync
   function syncFilesToFs(files) {
     if (!pyodide || !Array.isArray(files)) return;
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       if (f && f.name) {
         const safeName = f.name.replace(/^\/+/, '');
+        const content = f.content || '';
+        if (syncedFileCache[safeName] === content) continue;
         try {
-          pyodide.FS.writeFile('/home/pyodide/' + safeName, f.content || '', { encoding: 'utf8' });
+          pyodide.FS.writeFile('/home/pyodide/' + safeName, content, { encoding: 'utf8' });
+          syncedFileCache[safeName] = content;
         } catch (fsErr) {
           console.warn('FS write warning:', safeName, fsErr);
         }
       }
     }
   }
+
+  window.stopExecution = function () {
+    abortRequested = true;
+    window.__cancelInput();
+    if (pyodide) {
+      try {
+        pyodide.runPython('__pycraft_cancel_active_task__()');
+      } catch (_) {}
+    }
+    bridgeCall('onStopAcknowledged');
+  };
+
+  window.cleanRuntimeTempFiles = function () {
+    if (!pyodide) return;
+    try {
+      pyodide.runPython('__pycraft_clean_temp__()');
+    } catch (_) {}
+  };
+
+  window.checkPythonSyntax = function (requestId, codeJson) {
+    if (!pyodide || isExecuting) {
+      bridgeCall('onSyntaxCheckResult', String(requestId), '');
+      return;
+    }
+    try {
+      const code = JSON.parse(codeJson);
+      pyodide.globals.set('__pycraft_lint_code__', code);
+      const res = pyodide.runPython('__pycraft_check_syntax__(__pycraft_lint_code__)');
+      bridgeCall('onSyntaxCheckResult', String(requestId), String(res || ''));
+    } catch (_) {
+      bridgeCall('onSyntaxCheckResult', String(requestId), '');
+    }
+  };
 
   window.initPyodide = async function () {
     try {
@@ -906,6 +1085,8 @@ json.dumps(pkgs)
 
       await pyodide.runPythonAsync(`
 import sys, os
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+sys.dont_write_bytecode = True
 os.makedirs("/home/pyodide", exist_ok=True)
 os.chdir("/home/pyodide")
 if "/home/pyodide" not in sys.path:
@@ -920,7 +1101,6 @@ if "/home/pyodide" not in sys.path:
       bridgeCall('onReplBanner', String(banner));
       bridgeCall('onStatus', 'ready', 'Python ' + version + ' Ready');
 
-      // Warm up micropip list asynchronously so Libraries tab is immediately populated
       emitInstalledPackagesList();
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
@@ -935,10 +1115,16 @@ if "/home/pyodide" not in sys.path:
       return;
     }
     if (isExecuting) {
-      bridgeCall('onStderr', 'A script is already running. Tap Stop / Reset to interrupt.\n');
-      return;
+      window.stopExecution();
+      await new Promise((r) => setTimeout(r, 25));
+      if (isExecuting) {
+        bridgeCall('onStderr', 'Previous execution is stopping. Please retry.\n');
+        bridgeCall('onRunFinished', false, 0);
+        return;
+      }
     }
 
+    abortRequested = false;
     activeChannel = 'runner';
     isExecuting = true;
     const startTime = performance.now();
@@ -968,10 +1154,13 @@ for _m in list(sys.modules.keys()):
       success = Boolean(result);
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
-      bridgeCall('onStderr', 'Runtime Error: ' + msg + '\n');
+      if (!abortRequested) {
+        bridgeCall('onStderr', 'Runtime Error: ' + msg + '\n');
+      }
       success = false;
     } finally {
       isExecuting = false;
+      abortRequested = false;
       pendingInputResolver = null;
       const elapsedMs = Math.max(1, Math.round(performance.now() - startTime));
       bridgeCall('onRunFinished', success, elapsedMs);
@@ -989,6 +1178,7 @@ for _m in list(sys.modules.keys()):
       return;
     }
 
+    abortRequested = false;
     activeChannel = 'repl';
     isExecuting = true;
     let needsMore = false;
@@ -1005,6 +1195,7 @@ for _m in list(sys.modules.keys()):
       bridgeCall('onReplStderr', 'REPL Error: ' + msg + '\n');
     } finally {
       isExecuting = false;
+      abortRequested = false;
       pendingInputResolver = null;
       bridgeCall('onReplEvalFinished', needsMore);
     }
@@ -1031,6 +1222,7 @@ for _m in list(sys.modules.keys()):
       return;
     }
 
+    abortRequested = false;
     activeChannel = 'shell';
     isExecuting = true;
     let cwd = '~';
@@ -1058,6 +1250,7 @@ for _m in list(sys.modules.keys()):
       ok = false;
     } finally {
       isExecuting = false;
+      abortRequested = false;
       pendingInputResolver = null;
       bridgeCall('onShellCommandFinished', cwd, ok);
     }
@@ -1065,7 +1258,7 @@ for _m in list(sys.modules.keys()):
 
   async function handleShellPipCommand(args) {
     if (!args || args.length === 0) {
-      emitStdout('Usage:\n  pip install <package>\n  pip list\n  pip uninstall <package>\n');
+      emitStdout('Usage:\n  pip install [--no-cache-dir] <package>\n  pip list\n  pip uninstall <package>\n');
       return true;
     }
     const sub = args[0].toLowerCase();
@@ -1092,13 +1285,14 @@ for name, info in items:
         }
         for (let i = 0; i < pkgs.length; i++) {
           const pkg = pkgs[i];
-          emitStdout('Collecting ' + pkg + '...\n');
+          emitStdout('Collecting ' + pkg + ' (--no-cache-dir)...\n');
           try {
             pyodide.globals.set('__pycraft_pkg__', pkg);
             await pyodide.runPythonAsync(`
 import micropip
 await micropip.install(__pycraft_pkg__)
 _patch_matplotlib_if_available()
+__pycraft_clean_temp__()
 `);
             emitStdout('Successfully installed ' + pkg + '\n');
             bridgeCall('onPackagePersistedChange', pkg, 'add');
@@ -1123,6 +1317,7 @@ _patch_matplotlib_if_available()
             await pyodide.runPythonAsync(`
 import micropip
 micropip.uninstall(__pycraft_pkg__)
+__pycraft_clean_temp__()
 `);
             emitStdout('Successfully uninstalled ' + pkg + '\n');
             bridgeCall('onPackagePersistedChange', pkg, 'remove');
@@ -1154,7 +1349,7 @@ micropip.uninstall(__pycraft_pkg__)
       return;
     }
     try {
-      bridgeCall('onPackageEvent', cleanName, 'installing', 'Resolving ' + cleanName + ' via micropip...');
+      bridgeCall('onPackageEvent', cleanName, 'installing', 'Resolving ' + cleanName + ' (--no-cache-dir)...');
       await ensureMicropip();
       bridgeCall('onPackageEvent', cleanName, 'installing', 'Downloading & installing ' + cleanName + '...');
       pyodide.globals.set('__pycraft_pkg__', cleanName);
@@ -1162,6 +1357,7 @@ micropip.uninstall(__pycraft_pkg__)
 import micropip
 await micropip.install(__pycraft_pkg__)
 _patch_matplotlib_if_available()
+__pycraft_clean_temp__()
 `);
       await emitInstalledPackagesList();
       bridgeCall('onPackagePersistedChange', cleanName, 'add');
@@ -1182,6 +1378,7 @@ _patch_matplotlib_if_available()
       await pyodide.runPythonAsync(`
 import micropip
 micropip.uninstall(__pycraft_pkg__)
+__pycraft_clean_temp__()
 `);
       await emitInstalledPackagesList();
       bridgeCall('onPackagePersistedChange', cleanName, 'remove');
@@ -1208,6 +1405,7 @@ micropip.uninstall(__pycraft_pkg__)
 import micropip
 await micropip.install(__pycraft_pkg__)
 _patch_matplotlib_if_available()
+__pycraft_clean_temp__()
 `);
           bridgeCall('onPackageEvent', pkg, 'installed', 'Restored ' + pkg + '.');
         } catch (err) {

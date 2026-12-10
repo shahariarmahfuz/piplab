@@ -8,13 +8,17 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
+import com.example.model.AppThemeMode
 import com.example.model.EditorSettings
 import com.example.model.PyFile
 import com.example.model.StarterTemplates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -41,12 +45,57 @@ class WorkspaceRepository(private val context: Context) {
         val WORD_WRAP = booleanPreferencesKey("word_wrap")
         val AMOLED_BLACK = booleanPreferencesKey("amoled_black")
         val AUTO_CLOSE_PAIRS = booleanPreferencesKey("auto_close_pairs")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
         val SAVED_PACKAGES = stringSetPreferencesKey("saved_user_packages")
+        val SHELL_HISTORY_JSON = stringPreferencesKey("shell_history_json")
+        val REPL_HISTORY_JSON = stringPreferencesKey("repl_history_json")
+        val RUNTIME_VERSION_MARKER = stringPreferencesKey("runtime_version_marker")
     }
 
     val savedPackagesFlow: Flow<List<String>> = context.settingsDataStore.data.map { prefs ->
         (prefs[Keys.SAVED_PACKAGES] ?: emptySet()).sorted()
     }
+
+    val shellHistoryFlow: Flow<List<String>> = context.settingsDataStore.data.map { prefs ->
+        parseStringList(prefs[Keys.SHELL_HISTORY_JSON])
+    }
+
+    val replHistoryFlow: Flow<List<String>> = context.settingsDataStore.data.map { prefs ->
+        parseStringList(prefs[Keys.REPL_HISTORY_JSON])
+    }
+
+    suspend fun saveShellHistory(history: List<String>) {
+        val trimmed = history.takeLast(60)
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.SHELL_HISTORY_JSON] = encodeStringList(trimmed)
+        }
+    }
+
+    suspend fun saveReplHistory(history: List<String>) {
+        val trimmed = history.takeLast(60)
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.REPL_HISTORY_JSON] = encodeStringList(trimmed)
+        }
+    }
+
+    /**
+     * Checks once per app version whether runtime bootstrap/cache assets have been verified.
+     * Avoids redundant asset checks/extraction on every script execution.
+     */
+    suspend fun isRuntimeVersionCached(): Boolean {
+        val expected = currentRuntimeVersionMarker()
+        val stored = context.settingsDataStore.data.map { it[Keys.RUNTIME_VERSION_MARKER] }.first()
+        return stored == expected
+    }
+
+    suspend fun markRuntimeVersionCached() {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.RUNTIME_VERSION_MARKER] = currentRuntimeVersionMarker()
+        }
+    }
+
+    private fun currentRuntimeVersionMarker(): String =
+        "${BuildConfig.VERSION_NAME}_${BuildConfig.VERSION_CODE}_pyodide_0.26.4"
 
     suspend fun addSavedPackage(packageName: String) {
         val clean = packageName.trim().lowercase()
@@ -72,7 +121,8 @@ class WorkspaceRepository(private val context: Context) {
             tabSize = if (prefs[Keys.TAB_SIZE] == 2) 2 else 4,
             wordWrap = prefs[Keys.WORD_WRAP] ?: false,
             amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
-            autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true
+            autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true,
+            themeMode = parseThemeMode(prefs[Keys.THEME_MODE])
         )
     }
 
@@ -83,7 +133,8 @@ class WorkspaceRepository(private val context: Context) {
                 tabSize = if (prefs[Keys.TAB_SIZE] == 2) 2 else 4,
                 wordWrap = prefs[Keys.WORD_WRAP] ?: false,
                 amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
-                autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true
+                autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true,
+                themeMode = parseThemeMode(prefs[Keys.THEME_MODE])
             )
             val updated = transform(current)
             prefs[Keys.FONT_SIZE] = updated.fontSizeSp.coerceIn(12, 22)
@@ -91,6 +142,7 @@ class WorkspaceRepository(private val context: Context) {
             prefs[Keys.WORD_WRAP] = updated.wordWrap
             prefs[Keys.AMOLED_BLACK] = updated.amoledBlack
             prefs[Keys.AUTO_CLOSE_PAIRS] = updated.autoClosePairs
+            prefs[Keys.THEME_MODE] = updated.themeMode.name
         }
     }
 
@@ -183,6 +235,33 @@ class WorkspaceRepository(private val context: Context) {
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun parseThemeMode(raw: String?): AppThemeMode = when (raw) {
+        AppThemeMode.LIGHT.name -> AppThemeMode.LIGHT
+        AppThemeMode.SYSTEM.name -> AppThemeMode.SYSTEM
+        else -> AppThemeMode.DARK
+    }
+
+    private fun parseStringList(json: String?): List<String> {
+        if (json.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i)
+                    if (item.isNotBlank()) add(item)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun encodeStringList(items: List<String>): String {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        return arr.toString()
     }
 
     private fun createDefaultWorkspace(): WorkspaceSnapshot {

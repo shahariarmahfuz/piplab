@@ -36,8 +36,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -80,14 +81,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.engine.RuntimeStatus
 import com.example.model.TerminalEntry
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
-import com.example.ui.theme.TerminalInputBarBg
-import com.example.ui.theme.TerminalInputFieldBg
-import com.example.ui.theme.TerminalLiveText
 import kotlinx.coroutines.delay
 
 private data class ShellQuickChip(
@@ -110,13 +111,15 @@ fun WorkspaceShellScreen(
     onSubmitCommand: (String) -> Unit,
     onSubmitInput: (String) -> Unit,
     onClearOutput: () -> Unit,
-    onStopResetRuntime: () -> Unit
+    onStopExecution: () -> Unit,
+    onResetRuntime: () -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     val ideColors = LocalIdeColors.current
     val listState = rememberLazyListState()
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -129,31 +132,38 @@ fun WorkspaceShellScreen(
 
     val quickChips = remember {
         listOf(
+            ShellQuickChip("pip list", "shell_chip_pip_list", "pip list", executeImmediately = true),
+            ShellQuickChip("pip install ", "shell_chip_pip", "pip install "),
+            ShellQuickChip("python --version", "shell_chip_py_ver", "python --version", executeImmediately = true),
+            ShellQuickChip("clear", "shell_chip_clear", "clear", executeImmediately = true),
             ShellQuickChip("ls", "shell_chip_ls", "ls", executeImmediately = true),
             ShellQuickChip("python ", "shell_chip_python", "python "),
-            ShellQuickChip("pip install ", "shell_chip_pip", "pip install "),
-            ShellQuickChip("clear", "shell_chip_clear", "clear", executeImmediately = true),
             ShellQuickChip("↑", "shell_chip_up", "__UP__"),
             ShellQuickChip("↓", "shell_chip_down", "__DOWN__"),
-            ShellQuickChip("help", "shell_chip_help", "help", executeImmediately = true),
-            ShellQuickChip("pip list", "shell_chip_pip_list", "pip list", executeImmediately = true)
+            ShellQuickChip("help", "shell_chip_help", "help", executeImmediately = true)
         )
     }
 
-    LaunchedEffect(isWaitingForInput) {
+    val recentHistoryChips = remember(history) {
+        history.asReversed().distinct().take(6)
+    }
+
+    LaunchedEffect(isWaitingForInput, lifecycleOwner) {
         if (!isWaitingForInput) {
             cursorVisible = false
             return@LaunchedEffect
         }
-        cursorVisible = true
         try {
             focusRequester.requestFocus()
             keyboardController?.show()
         } catch (_: Exception) {
         }
-        while (true) {
-            delay(530L)
-            cursorVisible = !cursorVisible
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            cursorVisible = true
+            while (true) {
+                delay(530L)
+                cursorVisible = !cursorVisible
+            }
         }
     }
 
@@ -213,7 +223,6 @@ fun WorkspaceShellScreen(
         // Top App Bar
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -258,15 +267,34 @@ fun WorkspaceShellScreen(
                     )
                 }
 
-                IconButton(
-                    onClick = onStopResetRuntime,
-                    modifier = Modifier.testTag("shell_stop_reset_button")
-                ) {
-                    Icon(
-                        imageVector = if (isRunning) Icons.Rounded.StopCircle else Icons.Rounded.RestartAlt,
-                        contentDescription = stringResource(R.string.cd_stop_runtime),
-                        tint = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                if (isRunning) {
+                    FilledIconButton(
+                        onClick = onStopExecution,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = ideColors.stopRed,
+                            contentColor = ideColors.onStopRed
+                        ),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("shell_stop_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = stringResource(R.string.cd_stop_runtime),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = onResetRuntime,
+                        modifier = Modifier.testTag("shell_stop_reset_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = stringResource(R.string.cd_reset_runtime),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
                 IconButton(
@@ -282,7 +310,7 @@ fun WorkspaceShellScreen(
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
         // Shell Output Log
         SelectionContainer(
@@ -307,13 +335,13 @@ fun WorkspaceShellScreen(
                                     withStyle(SpanStyle(color = ideColors.readyGreen, fontWeight = FontWeight.Bold)) {
                                         append(entry.prompt)
                                     }
-                                    withStyle(SpanStyle(color = TerminalLiveText)) {
+                                    withStyle(SpanStyle(color = ideColors.terminalLiveText)) {
                                         append(entry.command)
                                     }
                                 },
                                 fontFamily = CodeFontFamily,
                                 fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.45f).sp
+                                lineHeight = (fontSizeSp * 1.44f).sp
                             )
                         }
 
@@ -321,12 +349,12 @@ fun WorkspaceShellScreen(
                             if (isLast && isWaitingForInput) {
                                 Text(
                                     text = buildAnnotatedString {
-                                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
+                                        withStyle(SpanStyle(color = ideColors.terminalLiveText)) {
                                             append(entry.text)
                                         }
                                         withStyle(
                                             SpanStyle(
-                                                color = TerminalLiveText,
+                                                color = ideColors.terminalLiveText,
                                                 fontWeight = FontWeight.Medium
                                             )
                                         ) {
@@ -343,15 +371,15 @@ fun WorkspaceShellScreen(
                                     },
                                     fontFamily = CodeFontFamily,
                                     fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.45f).sp
+                                    lineHeight = (fontSizeSp * 1.44f).sp
                                 )
                             } else {
                                 Text(
                                     text = entry.text.trimEnd('\n'),
                                     fontFamily = CodeFontFamily,
                                     fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.45f).sp,
-                                    color = MaterialTheme.colorScheme.onBackground
+                                    lineHeight = (fontSizeSp * 1.44f).sp,
+                                    color = ideColors.terminalLiveText
                                 )
                             }
                         }
@@ -359,8 +387,8 @@ fun WorkspaceShellScreen(
                         is TerminalEntry.Stderr -> {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
@@ -397,7 +425,7 @@ fun WorkspaceShellScreen(
                                 withStyle(SpanStyle(color = ideColors.cyanAccent, fontWeight = FontWeight.Bold)) {
                                     append("> ")
                                 }
-                                withStyle(SpanStyle(color = TerminalLiveText, fontWeight = FontWeight.Medium)) {
+                                withStyle(SpanStyle(color = ideColors.terminalLiveText, fontWeight = FontWeight.Medium)) {
                                     append(inputField.text)
                                 }
                                 withStyle(
@@ -411,7 +439,7 @@ fun WorkspaceShellScreen(
                             },
                             fontFamily = CodeFontFamily,
                             fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.45f).sp
+                            lineHeight = (fontSizeSp * 1.44f).sp
                         )
                     }
                 }
@@ -422,10 +450,9 @@ fun WorkspaceShellScreen(
             }
         }
 
-        // Bottom High-Contrast Quick-Action Chips + Command / Interactive Input Bar
+        // Bottom High-Contrast Quick-Action Chips + Persisted History Chips + Command Input Bar
         Surface(
-            color = TerminalInputBarBg,
-            tonalElevation = 6.dp,
+            color = ideColors.terminalInputBarBackground,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -433,9 +460,9 @@ fun WorkspaceShellScreen(
                     color = if (isWaitingForInput) {
                         ideColors.runAmber.copy(alpha = 0.75f)
                     } else {
-                        ideColors.cyanAccent.copy(alpha = 0.45f)
+                        MaterialTheme.colorScheme.outlineVariant
                     },
-                    thickness = 1.5.dp
+                    thickness = 1.dp
                 )
 
                 if (pendingInputPrompt != null) {
@@ -456,7 +483,7 @@ fun WorkspaceShellScreen(
                             text = pendingInputPrompt.trim().ifEmpty { "Waiting for program input..." },
                             fontFamily = CodeFontFamily,
                             fontSize = 12.sp,
-                            color = TerminalLiveText.copy(alpha = 0.85f),
+                            color = ideColors.terminalLiveText.copy(alpha = 0.85f),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -465,7 +492,7 @@ fun WorkspaceShellScreen(
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 6.dp),
+                            .padding(top = 6.dp, bottom = 4.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -489,22 +516,60 @@ fun WorkspaceShellScreen(
                                 },
                                 shape = RoundedCornerShape(8.dp),
                                 color = ideColors.symbolKeyBackground,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier
-                                    .height(40.dp)
+                                    .height(34.dp)
                                     .testTag(chip.tag)
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(horizontal = 12.dp)
+                                    modifier = Modifier.padding(horizontal = 10.dp)
                                 ) {
                                     Text(
                                         text = chip.label,
                                         fontFamily = CodeFontFamily,
                                         fontWeight = FontWeight.SemiBold,
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
+                                }
+                            }
+                        }
+
+                        if (recentHistoryChips.isNotEmpty()) {
+                            items(recentHistoryChips, key = { "hist_$it" }) { pastCmd ->
+                                Surface(
+                                    onClick = {
+                                        inputField = TextFieldValue(
+                                            text = pastCmd,
+                                            selection = TextRange(pastCmd.length)
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.History,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = pastCmd,
+                                            fontFamily = CodeFontFamily,
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -515,7 +580,7 @@ fun WorkspaceShellScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = if (isWaitingForInput) 6.dp else 0.dp),
+                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = if (isWaitingForInput) 6.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -541,13 +606,13 @@ fun WorkspaceShellScreen(
                                 },
                                 fontFamily = CodeFontFamily,
                                 fontSize = 13.sp,
-                                color = Color(0xFF9AA5B8)
+                                color = ideColors.terminalPlaceholderText
                             )
                         },
                         textStyle = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = CodeFontFamily,
                             fontSize = 15.sp,
-                            color = TerminalLiveText
+                            color = ideColors.terminalLiveText
                         ),
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
@@ -559,14 +624,14 @@ fun WorkspaceShellScreen(
                             onSend = { executeSend() },
                             onDone = { executeSend() }
                         ),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TerminalLiveText,
-                            unfocusedTextColor = TerminalLiveText,
-                            focusedContainerColor = TerminalInputFieldBg,
-                            unfocusedContainerColor = TerminalInputFieldBg,
+                            focusedTextColor = ideColors.terminalLiveText,
+                            unfocusedTextColor = ideColors.terminalLiveText,
+                            focusedContainerColor = ideColors.terminalInputFieldBackground,
+                            unfocusedContainerColor = ideColors.terminalInputFieldBackground,
                             focusedBorderColor = if (isWaitingForInput) ideColors.runAmber else ideColors.cyanAccent,
-                            unfocusedBorderColor = ideColors.cyanAccent.copy(alpha = 0.5f),
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                             cursorColor = ideColors.runAmber
                         ),
                         modifier = Modifier
@@ -579,8 +644,8 @@ fun WorkspaceShellScreen(
                         onClick = { executeSend() },
                         enabled = !isRunning || isWaitingForInput,
                         colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = ideColors.runAmber,
-                            contentColor = ideColors.onRunAmber
+                            containerColor = ideColors.playGreen,
+                            contentColor = ideColors.onPlayGreen
                         ),
                         modifier = Modifier
                             .size(48.dp)
@@ -611,7 +676,7 @@ private fun ShellInlineChartCard(base64Png: String) {
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth()
         ) {
             Image(

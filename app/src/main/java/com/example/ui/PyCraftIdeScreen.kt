@@ -37,21 +37,29 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.SnackbarHost
@@ -63,6 +71,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,9 +79,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -83,11 +95,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.engine.RuntimeStatus
 import com.example.model.ActiveScreen
+import com.example.model.AppThemeMode
+import com.example.model.CompletionItem
 import com.example.model.PyFile
 import com.example.ui.drawer.FileDrawerContent
 import com.example.ui.drawer.FileNameDialog
 import com.example.ui.editor.CodeEditorView
+import com.example.ui.editor.CodeOutlineBottomSheet
+import com.example.ui.editor.EditorUndoRedoManager
+import com.example.ui.editor.PythonCodeFormatter
+import com.example.ui.editor.PythonIntelliSenseEngine
+import com.example.ui.editor.PythonQuickDocs
+import com.example.ui.editor.PythonSnippets
+import com.example.ui.editor.QuickDocsBottomSheet
 import com.example.ui.editor.SmartAutoPairEngine
+import com.example.ui.editor.SnippetsBottomSheet
 import com.example.ui.editor.SymbolBar
 import com.example.ui.interpreter.InterpreterScreen
 import com.example.ui.packages.PipManagerScreen
@@ -97,8 +119,12 @@ import com.example.ui.terminal.TerminalView
 import com.example.ui.theme.CodeFontFamily
 import com.example.ui.theme.LocalIdeColors
 import com.example.viewmodel.IdeViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+@Suppress("DEPRECATION")
 @Composable
 fun PyCraftIdeScreen(viewModel: IdeViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -106,9 +132,14 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
+    val clipboardManager = LocalClipboardManager.current
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showQuickNewFileDialog by remember { mutableStateOf(false) }
+    var showOutlineSheet by remember { mutableStateOf(false) }
+    var showQuickDocsSheet by remember { mutableStateOf(false) }
+    var showSnippetsSheet by remember { mutableStateOf(false) }
+    var isFindBarVisible by remember { mutableStateOf(false) }
 
     // Ensure the hidden code editor releases focus when opening the terminal overlay or another screen
     LaunchedEffect(state.isTerminalOverlayOpen, state.activeScreen) {
@@ -123,13 +154,59 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
         mutableStateOf(TextFieldValue(text = text, selection = TextRange(text.length)))
     }
 
-    // Keep TextFieldValue synced if active file content changes externally (e.g. template or shell sync)
+    // Per-file grouped Undo/Redo history stack
+    val undoRedoManager = remember(activeFile?.id) {
+        EditorUndoRedoManager().apply { reset(editorTextFieldValue) }
+    }
+    var undoRedoVersion by remember(activeFile?.id) { mutableIntStateOf(0) }
+
+    fun applyEditorChange(updated: TextFieldValue, forceNewUndoGroup: Boolean = false) {
+        val previous = editorTextFieldValue
+        if (previous.text != updated.text) {
+            undoRedoManager.recordChange(
+                previous = previous,
+                next = updated,
+                forceNewGroup = forceNewUndoGroup
+            )
+            undoRedoVersion++
+        }
+        editorTextFieldValue = updated
+        if (previous.text != updated.text) {
+            viewModel.updateActiveFileContent(updated.text)
+        }
+    }
+
+    // Keep TextFieldValue synced if active file content changes externally (e.g. Auto-Import, template, or shell sync)
     LaunchedEffect(activeFile?.id, activeFile?.content) {
         val latest = activeFile?.content.orEmpty()
         if (latest != editorTextFieldValue.text) {
-            val safeCursor = editorTextFieldValue.selection.start.coerceIn(0, latest.length)
-            editorTextFieldValue = TextFieldValue(text = latest, selection = TextRange(safeCursor))
+            val previous = editorTextFieldValue
+            val delta = latest.length - previous.text.length
+            val shiftedCursor = (previous.selection.start + delta).coerceIn(0, latest.length)
+            val updated = TextFieldValue(text = latest, selection = TextRange(shiftedCursor))
+            undoRedoManager.recordChange(previous = previous, next = updated, forceNewGroup = true)
+            undoRedoVersion++
+            editorTextFieldValue = updated
         }
+    }
+
+    // Lightweight offline IntelliSense computed asynchronously on Dispatchers.Default
+    var completionContext by remember { mutableStateOf<PythonIntelliSenseEngine.CompletionContext?>(null) }
+    var completionItems by remember { mutableStateOf<List<CompletionItem>>(emptyList()) }
+    LaunchedEffect(editorTextFieldValue.text, editorTextFieldValue.selection, state.activeScreen, state.isTerminalOverlayOpen) {
+        if (state.activeScreen != ActiveScreen.EDITOR || state.isTerminalOverlayOpen || !editorTextFieldValue.selection.collapsed) {
+            completionContext = null
+            completionItems = emptyList()
+            return@LaunchedEffect
+        }
+        delay(55L)
+        val snapshotText = editorTextFieldValue.text
+        val snapshotCursor = editorTextFieldValue.selection.start
+        val (ctx, items) = withContext(Dispatchers.Default) {
+            PythonIntelliSenseEngine.getCompletions(snapshotText, snapshotCursor)
+        }
+        completionContext = ctx
+        completionItems = items
     }
 
     // Compute live cursor metrics for Pydroid-style drawer header
@@ -254,17 +331,32 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                 .fillMaxSize()
                                 .statusBarsPadding()
                         ) {
+                            // Clean Material 3 Top App Bar — primary Run/Stop lives here, zero overlapping FAB
                             IdeHeaderBar(
                                 runtimeStatus = state.runtimeStatus,
                                 runtimeStatusMessage = state.runtimeStatusMessage,
+                                themeMode = state.settings.themeMode,
+                                isRunning = state.isRunning,
                                 isSplitScreen = isSplitScreen,
                                 isInstallingPackage = state.installingPackage != null,
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onRetryRuntime = { viewModel.retryRuntimeInit() },
+                                onRunOrStop = {
+                                    if (state.isRunning) {
+                                        viewModel.stopExecution()
+                                    } else {
+                                        viewModel.runActiveFile(openMobileOverlay = !isSplitScreen)
+                                    }
+                                },
+                                onOpenOutline = { showOutlineSheet = true },
+                                onCycleTheme = { viewModel.cycleThemeMode() },
                                 onOpenTerminal = { viewModel.setTerminalOverlayOpen(true) },
                                 onOpenPackages = { viewModel.navigateTo(ActiveScreen.PIP) },
-                                onOpenSettings = { showSettingsDialog = true }
+                                onOpenSettings = { showSettingsDialog = true },
+                                onResetRuntime = { viewModel.stopAndResetRuntime() }
                             )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
                             FileTabBar(
                                 files = state.files,
@@ -287,84 +379,142 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                         .weight(if (isSplitScreen) 0.58f else 1f)
                                         .fillMaxHeight()
                                 ) {
-                                    Box(
+                                    CodeEditorView(
+                                        value = editorTextFieldValue,
+                                        onValueChange = { updated ->
+                                            applyEditorChange(updated, forceNewUndoGroup = false)
+                                        },
+                                        settings = state.settings,
+                                        syntaxDiagnostic = state.syntaxDiagnostic,
+                                        jumpToLineRequest = state.jumpToLineRequest,
+                                        isFindBarVisible = isFindBarVisible,
+                                        onCloseFindBar = { isFindBarVisible = false },
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth()
-                                    ) {
-                                        CodeEditorView(
-                                            value = editorTextFieldValue,
-                                            onValueChange = { updated ->
-                                                editorTextFieldValue = updated
-                                                viewModel.updateActiveFileContent(updated.text)
-                                            },
-                                            settings = state.settings,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
+                                    )
 
-                                        val ideColors = LocalIdeColors.current
-                                        FloatingActionButton(
-                                            onClick = {
-                                                if (state.isRunning) {
-                                                    viewModel.stopAndResetRuntime()
-                                                } else {
-                                                    viewModel.runActiveFile(openMobileOverlay = !isSplitScreen)
-                                                }
-                                            },
-                                            shape = CircleShape,
-                                            containerColor = if (state.isRunning) {
-                                                MaterialTheme.colorScheme.error
-                                            } else {
-                                                ideColors.runAmber
-                                            },
-                                            contentColor = if (state.isRunning) {
-                                                MaterialTheme.colorScheme.onError
-                                            } else {
-                                                ideColors.onRunAmber
-                                            },
-                                            elevation = FloatingActionButtonDefaults.elevation(
-                                                defaultElevation = 6.dp,
-                                                pressedElevation = 10.dp
-                                            ),
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(end = 16.dp, bottom = 14.dp)
-                                                .size(58.dp)
-                                                .testTag("run_code_fab")
-                                        ) {
-                                            if (state.runtimeStatus == RuntimeStatus.LOADING || state.runtimeStatus == RuntimeStatus.RESETTING) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(24.dp),
-                                                    strokeWidth = 2.5.dp,
-                                                    color = ideColors.onRunAmber
-                                                )
-                                            } else if (state.isRunning) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Stop,
-                                                    contentDescription = stringResource(R.string.cd_stop_runtime),
-                                                    modifier = Modifier.size(30.dp)
-                                                )
-                                            } else {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.PlayArrow,
-                                                    contentDescription = stringResource(R.string.cd_run_code),
-                                                    modifier = Modifier.size(32.dp)
-                                                )
-                                            }
-                                        }
-                                    }
+                                    // Force recomposition dependency on undoRedoVersion for Undo/Redo enablement
+                                    val canUndo = remember(undoRedoVersion) { undoRedoManager.canUndo }
+                                    val canRedo = remember(undoRedoVersion) { undoRedoManager.canRedo }
 
                                     SymbolBar(
                                         tabSize = state.settings.tabSize,
+                                        canUndo = canUndo,
+                                        canRedo = canRedo,
+                                        completions = completionItems,
+                                        importHints = state.importHints,
                                         onInsertSymbol = { symbol ->
                                             val updated = SmartAutoPairEngine.insertSymbol(
                                                 current = editorTextFieldValue,
                                                 symbol = symbol,
                                                 autoCloseEnabled = state.settings.autoClosePairs
                                             )
-                                            editorTextFieldValue = updated
-                                            viewModel.updateActiveFileContent(updated.text)
-                                        }
+                                            applyEditorChange(updated, forceNewUndoGroup = false)
+                                        },
+                                        onSelectCompletion = { item ->
+                                            val ctx = completionContext ?: return@SymbolBar
+                                            val updated = PythonIntelliSenseEngine.applyCompletion(
+                                                current = editorTextFieldValue,
+                                                context = ctx,
+                                                item = item
+                                            )
+                                            applyEditorChange(updated, forceNewUndoGroup = true)
+                                        },
+                                        onApplyImportHint = { hint ->
+                                            viewModel.applyImportHint(hint)
+                                        },
+                                        onDismissImportHint = { hintId ->
+                                            viewModel.dismissImportHint(hintId)
+                                        },
+                                        onUndo = {
+                                            undoRedoManager.undo(editorTextFieldValue)?.let { prev ->
+                                                undoRedoVersion++
+                                                editorTextFieldValue = prev
+                                                viewModel.updateActiveFileContent(prev.text)
+                                            }
+                                        },
+                                        onRedo = {
+                                            undoRedoManager.redo(editorTextFieldValue)?.let { next ->
+                                                undoRedoVersion++
+                                                editorTextFieldValue = next
+                                                viewModel.updateActiveFileContent(next.text)
+                                            }
+                                        },
+                                        onSelectAll = {
+                                            editorTextFieldValue = editorTextFieldValue.copy(
+                                                selection = TextRange(0, editorTextFieldValue.text.length)
+                                            )
+                                        },
+                                        onCopy = {
+                                            val sel = editorTextFieldValue.selection
+                                            val toCopy = if (!sel.collapsed) {
+                                                editorTextFieldValue.text.substring(sel.min, sel.max)
+                                            } else {
+                                                editorTextFieldValue.text
+                                            }
+                                            if (toCopy.isNotEmpty()) {
+                                                clipboardManager.setText(AnnotatedString(toCopy))
+                                                viewModel.showTransientMessage(
+                                                    if (sel.collapsed) "Copied entire file" else "Copied selection"
+                                                )
+                                            }
+                                        },
+                                        onPaste = {
+                                            val clipText = clipboardManager.getText()?.text
+                                            if (!clipText.isNullOrEmpty()) {
+                                                val sel = editorTextFieldValue.selection
+                                                val start = sel.min.coerceIn(0, editorTextFieldValue.text.length)
+                                                val end = sel.max.coerceIn(start, editorTextFieldValue.text.length)
+                                                val updatedText = buildString {
+                                                    append(editorTextFieldValue.text, 0, start)
+                                                    append(clipText)
+                                                    append(editorTextFieldValue.text, end, editorTextFieldValue.text.length)
+                                                }
+                                                val newCursor = (start + clipText.length).coerceIn(0, updatedText.length)
+                                                applyEditorChange(
+                                                    TextFieldValue(text = updatedText, selection = TextRange(newCursor)),
+                                                    forceNewUndoGroup = true
+                                                )
+                                            }
+                                        },
+                                        onCut = {
+                                            val sel = editorTextFieldValue.selection
+                                            if (!sel.collapsed) {
+                                                val start = sel.min.coerceIn(0, editorTextFieldValue.text.length)
+                                                val end = sel.max.coerceIn(start, editorTextFieldValue.text.length)
+                                                val cutText = editorTextFieldValue.text.substring(start, end)
+                                                clipboardManager.setText(AnnotatedString(cutText))
+                                                val updatedText = editorTextFieldValue.text.removeRange(start, end)
+                                                applyEditorChange(
+                                                    TextFieldValue(text = updatedText, selection = TextRange(start)),
+                                                    forceNewUndoGroup = true
+                                                )
+                                            } else {
+                                                viewModel.showTransientMessage("Select text first to cut")
+                                            }
+                                        },
+                                        onToggleFind = {
+                                            isFindBarVisible = !isFindBarVisible
+                                        },
+                                        onFormatCode = {
+                                            val formatted = PythonCodeFormatter.format(
+                                                code = editorTextFieldValue.text,
+                                                tabSize = state.settings.tabSize
+                                            )
+                                            if (formatted == editorTextFieldValue.text) {
+                                                viewModel.showTransientMessage("Code is already cleanly formatted")
+                                            } else {
+                                                val safeCursor = editorTextFieldValue.selection.start.coerceIn(0, formatted.length)
+                                                applyEditorChange(
+                                                    TextFieldValue(text = formatted, selection = TextRange(safeCursor)),
+                                                    forceNewUndoGroup = true
+                                                )
+                                                viewModel.showTransientMessage("Formatted Python code")
+                                            }
+                                        },
+                                        onOpenSnippets = { showSnippetsSheet = true },
+                                        onOpenQuickDocs = { showQuickDocsSheet = true }
                                     )
                                 }
 
@@ -376,13 +526,18 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                         pendingInputPrompt = state.pendingInputPrompt,
                                         lastExecutionMs = state.lastExecutionMs,
                                         lastRunSuccess = state.lastRunSuccess,
+                                        errorDiagnosis = state.errorDiagnosis,
+                                        installingPackage = state.installingPackage,
                                         isOverlayMode = false,
                                         fontSizeSp = state.settings.fontSizeSp,
                                         onBackToEditor = {},
                                         onClear = { viewModel.clearTerminal() },
                                         onRunAgain = { viewModel.runActiveFile(openMobileOverlay = false) },
-                                        onStopResetRuntime = { viewModel.stopAndResetRuntime() },
+                                        onStopExecution = { viewModel.stopExecution() },
+                                        onResetRuntime = { viewModel.stopAndResetRuntime() },
                                         onSubmitInput = { viewModel.submitTerminalInput(it) },
+                                        onJumpToLine = { viewModel.jumpToLine(it) },
+                                        onInstallMissingPackage = { viewModel.installMissingPackageFromErrorDoctor(it) },
                                         modifier = Modifier
                                             .weight(0.42f)
                                             .fillMaxHeight()
@@ -403,13 +558,18 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                 pendingInputPrompt = state.pendingInputPrompt,
                                 lastExecutionMs = state.lastExecutionMs,
                                 lastRunSuccess = state.lastRunSuccess,
+                                errorDiagnosis = state.errorDiagnosis,
+                                installingPackage = state.installingPackage,
                                 isOverlayMode = true,
                                 fontSizeSp = state.settings.fontSizeSp,
                                 onBackToEditor = { viewModel.setTerminalOverlayOpen(false) },
                                 onClear = { viewModel.clearTerminal() },
                                 onRunAgain = { viewModel.runActiveFile(openMobileOverlay = true) },
-                                onStopResetRuntime = { viewModel.stopAndResetRuntime() },
+                                onStopExecution = { viewModel.stopExecution() },
+                                onResetRuntime = { viewModel.stopAndResetRuntime() },
                                 onSubmitInput = { viewModel.submitTerminalInput(it) },
+                                onJumpToLine = { viewModel.jumpToLine(it) },
+                                onInstallMissingPackage = { viewModel.installMissingPackageFromErrorDoctor(it) },
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -446,7 +606,8 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                         onSubmitCommand = { viewModel.submitShellCommand(it) },
                         onSubmitInput = { viewModel.submitShellInput(it) },
                         onClearOutput = { viewModel.clearShellOutput() },
-                        onStopResetRuntime = { viewModel.stopAndResetRuntime() }
+                        onStopExecution = { viewModel.stopExecution() },
+                        onResetRuntime = { viewModel.stopAndResetRuntime() }
                     )
                 }
 
@@ -471,7 +632,7 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 64.dp, start = 12.dp, end = 12.dp)
+                    .padding(bottom = 84.dp, start = 12.dp, end = 12.dp)
             )
         }
     }
@@ -479,6 +640,11 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
     if (showSettingsDialog) {
         EditorSettingsDialog(
             settings = state.settings,
+            cacheSizeFormatted = state.cacheSizeFormatted,
+            isClearingCache = state.isClearingCache,
+            onRefreshCacheSize = { viewModel.refreshCacheSize() },
+            onClearCache = { viewModel.clearCacheAndTempFiles() },
+            onThemeModeChange = { viewModel.updateThemeMode(it) },
             onFontSizeChange = { viewModel.updateFontSize(it) },
             onTabSizeChange = { viewModel.updateTabSize(it) },
             onWordWrapChange = { viewModel.updateWordWrap(it) },
@@ -500,21 +666,90 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
             }
         )
     }
+
+    if (showOutlineSheet) {
+        val outlineSymbols = remember(editorTextFieldValue.text) {
+            PythonQuickDocs.extractCodeOutline(editorTextFieldValue.text)
+        }
+        CodeOutlineBottomSheet(
+            fileName = activeFile?.name ?: "main.py",
+            symbols = outlineSymbols,
+            onJumpToLine = { line ->
+                showOutlineSheet = false
+                viewModel.jumpToLine(line)
+            },
+            onDismiss = { showOutlineSheet = false }
+        )
+    }
+
+    if (showQuickDocsSheet) {
+        val symbolAtCursor = remember(editorTextFieldValue.text, editorTextFieldValue.selection.start) {
+            PythonQuickDocs.extractSymbolAtCursor(
+                editorTextFieldValue.text,
+                editorTextFieldValue.selection.start
+            )
+        }
+        QuickDocsBottomSheet(
+            initialSymbol = symbolAtCursor,
+            onInsertExample = { example ->
+                val sel = editorTextFieldValue.selection
+                val start = sel.min.coerceIn(0, editorTextFieldValue.text.length)
+                val end = sel.max.coerceIn(start, editorTextFieldValue.text.length)
+                val prefix = if (start > 0 && editorTextFieldValue.text[start - 1] != '\n') "\n" else ""
+                val inserted = "$prefix$example\n"
+                val updatedText = buildString {
+                    append(editorTextFieldValue.text, 0, start)
+                    append(inserted)
+                    append(editorTextFieldValue.text, end, editorTextFieldValue.text.length)
+                }
+                val newCursor = (start + inserted.length).coerceIn(0, updatedText.length)
+                applyEditorChange(
+                    TextFieldValue(text = updatedText, selection = TextRange(newCursor)),
+                    forceNewUndoGroup = true
+                )
+                viewModel.showTransientMessage("Inserted example code")
+            },
+            onDismiss = { showQuickDocsSheet = false }
+        )
+    }
+
+    if (showSnippetsSheet) {
+        SnippetsBottomSheet(
+            onSelectSnippet = { snippet ->
+                showSnippetsSheet = false
+                val updated = PythonSnippets.insertWithIndent(
+                    current = editorTextFieldValue,
+                    snippet = snippet,
+                    tabSize = state.settings.tabSize
+                )
+                applyEditorChange(updated, forceNewUndoGroup = true)
+                viewModel.showTransientMessage("Inserted ${snippet.title}")
+            },
+            onDismiss = { showSnippetsSheet = false }
+        )
+    }
 }
 
 @Composable
 private fun IdeHeaderBar(
     runtimeStatus: RuntimeStatus,
     runtimeStatusMessage: String,
+    themeMode: AppThemeMode,
+    isRunning: Boolean,
     isSplitScreen: Boolean,
     isInstallingPackage: Boolean,
     onOpenDrawer: () -> Unit,
     onRetryRuntime: () -> Unit,
+    onRunOrStop: () -> Unit,
+    onOpenOutline: () -> Unit,
+    onCycleTheme: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenPackages: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onResetRuntime: () -> Unit
 ) {
     val ideColors = LocalIdeColors.current
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -608,50 +843,161 @@ private fun IdeHeaderBar(
                 }
             }
 
-            if (!isSplitScreen) {
-                IconButton(
-                    onClick = onOpenTerminal,
-                    modifier = Modifier.testTag("open_terminal_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Terminal,
-                        contentDescription = stringResource(R.string.cd_terminal),
-                        tint = ideColors.cyanAccent
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = onOpenPackages,
-                modifier = Modifier.testTag("open_packages_button")
+            // Primary Run (Green Play) / Stop (Red Stop) button cleanly placed in Top App Bar
+            val isBusyBooting = runtimeStatus == RuntimeStatus.LOADING || runtimeStatus == RuntimeStatus.RESETTING
+            FilledIconButton(
+                onClick = onRunOrStop,
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = when {
+                        isRunning -> ideColors.stopRed
+                        isBusyBooting -> MaterialTheme.colorScheme.surfaceVariant
+                        else -> ideColors.playGreen
+                    },
+                    contentColor = if (isBusyBooting) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
+                ),
+                modifier = Modifier
+                    .padding(end = 2.dp)
+                    .size(40.dp)
+                    .testTag("run_code_button")
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Extension,
-                        contentDescription = stringResource(R.string.cd_packages),
-                        tint = if (isInstallingPackage) ideColors.runAmber else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (isInstallingPackage) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(ideColors.runAmber)
+                when {
+                    isBusyBooting -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    isRunning -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = stringResource(R.string.cd_stop_runtime),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_run_code),
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
             }
 
             IconButton(
-                onClick = onOpenSettings,
-                modifier = Modifier.testTag("open_settings_button")
+                onClick = onOpenOutline,
+                modifier = Modifier.testTag("open_outline_button")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = stringResource(R.string.cd_settings),
+                    imageVector = Icons.Rounded.AccountTree,
+                    contentDescription = stringResource(R.string.cd_outline),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+
+            IconButton(
+                onClick = onCycleTheme,
+                modifier = Modifier.testTag("toggle_theme_button")
+            ) {
+                Icon(
+                    imageVector = when (themeMode) {
+                        AppThemeMode.LIGHT -> Icons.Rounded.LightMode
+                        AppThemeMode.DARK -> Icons.Rounded.DarkMode
+                        AppThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto
+                    },
+                    contentDescription = stringResource(R.string.cd_theme_toggle),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Box {
+                IconButton(
+                    onClick = { showOverflowMenu = true },
+                    modifier = Modifier.testTag("open_more_menu_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = stringResource(R.string.cd_more_actions),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (isInstallingPackage) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(ideColors.runAmber)
+                            )
+                        }
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false }
+                ) {
+                    if (!isSplitScreen) {
+                        DropdownMenuItem(
+                            text = { Text("Terminal Output") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = ideColors.cyanAccent)
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenTerminal()
+                            },
+                            modifier = Modifier.testTag("menu_open_terminal")
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (isInstallingPackage) "Pip Packages (Installing...)" else "Pip Packages")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Extension,
+                                contentDescription = null,
+                                tint = if (isInstallingPackage) ideColors.runAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onOpenPackages()
+                        },
+                        modifier = Modifier.testTag("menu_open_packages")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Settings") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Settings, contentDescription = null)
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onOpenSettings()
+                        },
+                        modifier = Modifier.testTag("menu_open_settings")
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    DropdownMenuItem(
+                        text = { Text("Reset Python Runtime") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onResetRuntime()
+                        },
+                        modifier = Modifier.testTag("menu_reset_runtime")
+                    )
+                }
             }
         }
     }
@@ -685,12 +1031,12 @@ private fun FileTabBar(
                     onClick = { onSelectFile(file.id) },
                     shape = RoundedCornerShape(8.dp),
                     color = if (isActive) {
-                        MaterialTheme.colorScheme.surfaceVariant
+                        MaterialTheme.colorScheme.surface
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerLow
                     },
                     border = if (isActive) {
-                        BorderStroke(1.dp, ideColors.runAmber.copy(alpha = 0.6f))
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
                     } else {
                         BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     },

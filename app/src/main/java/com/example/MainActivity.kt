@@ -6,14 +6,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.PyCraftIdeScreen
 import com.example.ui.theme.PyCraftTheme
+import com.example.ui.theme.resolveDarkTheme
 import com.example.viewmodel.IdeViewModel
 
 class MainActivity : ComponentActivity() {
+
+    private val ideViewModel: IdeViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -21,12 +26,42 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         setContent {
-            val viewModel: IdeViewModel = viewModel()
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
+            val state by ideViewModel.uiState.collectAsStateWithLifecycle()
+            val isDark = resolveDarkTheme(state.settings.themeMode)
 
-            PyCraftTheme(amoledBlack = state.settings.amoledBlack) {
-                PyCraftIdeScreen(viewModel = viewModel)
+            LaunchedEffect(isDark) {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+            }
+
+            PyCraftTheme(
+                themeMode = state.settings.themeMode,
+                amoledBlack = state.settings.amoledBlack
+            ) {
+                PyCraftIdeScreen(viewModel = ideViewModel)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ideViewModel.onAppForegrounded()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ideViewModel.onAppPaused()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        ideViewModel.onAppBackgrounded()
     }
 }

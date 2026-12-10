@@ -5,7 +5,8 @@
     <string name="cd_settings">Open editor settings</string>
     <string name="cd_terminal">Open terminal output</string>
     <string name="cd_run_code">Run Python code</string>
-    <string name="cd_stop_runtime">Stop and reset Python runtime</string>
+    <string name="cd_stop_runtime">Stop execution</string>
+    <string name="cd_reset_runtime">Reset Python runtime</string>
     <string name="cd_clear_terminal">Clear terminal output</string>
     <string name="cd_back_to_editor">Back to editor</string>
     <string name="cd_send_input">Send terminal input</string>
@@ -18,6 +19,19 @@
     <string name="cd_install_package">Install package</string>
     <string name="cd_chart_output">Matplotlib chart output</string>
     <string name="cd_app_logo">PyCraft IDE logo</string>
+    <string name="cd_outline">Open code outline</string>
+    <string name="cd_theme_toggle">Switch app theme</string>
+    <string name="cd_more_actions">More editor actions</string>
+    <string name="cd_undo">Undo edit</string>
+    <string name="cd_redo">Redo edit</string>
+    <string name="cd_select_all">Select all text</string>
+    <string name="cd_copy">Copy selected text</string>
+    <string name="cd_paste">Paste from clipboard</string>
+    <string name="cd_cut">Cut selected text</string>
+    <string name="cd_find">Find in file</string>
+    <string name="cd_format_code">Format Python code</string>
+    <string name="cd_snippets">Open code snippets</string>
+    <string name="cd_quick_docs">Open offline Python quick docs</string>
 
     <string name="status_loading_python">Loading Python 3.12...</string>
     <string name="status_python_ready">Python Ready</string>
@@ -38,7 +52,7 @@
     <string name="action_create">Create</string>
     <string name="action_save">Save</string>
     <string name="action_retry">Retry</string>
-    <string name="action_reset_runtime">Stop / Reset</string>
+    <string name="action_reset_runtime">Reset</string>
     <string name="action_back_editor">Editor</string>
     <string name="action_clear">Clear</string>
     <string name="action_send">Send</string>
@@ -46,25 +60,32 @@
 
     <string name="terminal_title">Terminal</string>
     <string name="terminal_empty_title">Ready to execute Python 3.12</string>
-    <string name="terminal_empty_hint">Tap the amber Play button to run your active script. Interactive input() and Matplotlib charts render right here.</string>
+    <string name="terminal_empty_hint">Tap the green Play button in the top bar to run your script. Interactive input(), Matplotlib charts, and Smart Error Doctor appear here.</string>
     <string name="terminal_input_placeholder">Type input...</string>
 
     <string name="packages_title">Pip Packages</string>
-    <string name="packages_subtitle">Install pure-Python &amp; scientific packages via micropip</string>
+    <string name="packages_subtitle">Install pure-Python &amp; scientific packages via micropip (--no-cache-dir)</string>
     <string name="packages_input_hint">Package name (e.g. requests, pytz)</string>
     <string name="packages_quick_install">Quick Install</string>
     <string name="packages_installed">Installed Packages</string>
     <string name="packages_none_installed">No extra packages installed yet. Standard library is ready out of the box.</string>
 
-    <string name="settings_title">Editor Settings</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_theme">Appearance</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_system">System</string>
     <string name="settings_font_size">Font Size</string>
     <string name="settings_tab_size">Tab Size</string>
     <string name="settings_word_wrap">Word Wrap</string>
     <string name="settings_word_wrap_desc">Wrap long code lines to fit screen width</string>
-    <string name="settings_amoled_theme">AMOLED Black Theme</string>
+    <string name="settings_amoled_theme">AMOLED Black (Dark Mode)</string>
     <string name="settings_amoled_theme_desc">Pure black surfaces for OLED screens</string>
     <string name="settings_auto_close_pairs">Auto-close brackets &amp; quotes</string>
     <string name="settings_auto_close_pairs_desc">Smartly pair (), [], {}, \"\", and \'\' with skip-over and selection wrap</string>
+    <string name="settings_storage_title">Storage &amp; Cache</string>
+    <string name="settings_clear_cache">Clear Cache &amp; Temp Files</string>
+    <string name="settings_clear_cache_desc">Preserves all saved scripts and installed packages</string>
 
     <string name="dialog_new_file_title">New Python File</string>
     <string name="dialog_rename_file_title">Rename File</string>
@@ -95,4 +116,10 @@
     <string name="pip_search_hint">Filter installed libraries...</string>
     <string name="pip_install_log_title">Installation Log</string>
     <string name="cd_uninstall_package">Uninstall package</string>
+
+    <string name="error_doctor_title">Smart Error Doctor</string>
+    <string name="outline_title">Code Outline</string>
+    <string name="outline_empty">No functions (def) or classes found in this file yet.</string>
+    <string name="quick_docs_title">Python Quick Docs</string>
+    <string name="snippets_title">Code Snippets</string>
 </resources>

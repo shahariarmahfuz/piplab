@@ -4,16 +4,24 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.StorageCacheManager
 import com.example.data.WorkspaceRepository
 import com.example.engine.PyodideRuntimeEngine
 import com.example.engine.RuntimeEvent
 import com.example.engine.RuntimeStatus
 import com.example.model.ActiveScreen
+import com.example.model.AppThemeMode
 import com.example.model.EditorSettings
+import com.example.model.ErrorDiagnosis
+import com.example.model.ImportHint
 import com.example.model.InstalledPackage
 import com.example.model.PyFile
 import com.example.model.StarterTemplate
+import com.example.model.SyntaxDiagnostic
 import com.example.model.TerminalEntry
+import com.example.ui.editor.PythonErrorDoctor
+import com.example.ui.editor.PythonImportAdvisor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 data class IdeUiState(
     val activeScreen: ActiveScreen = ActiveScreen.EDITOR,
@@ -36,6 +46,13 @@ data class IdeUiState(
     val lastExecutionMs: Long? = null,
     val lastRunSuccess: Boolean? = null,
     val isTerminalOverlayOpen: Boolean = false,
+
+    // Offline Intelligence: Syntax Diagnostics, Error Doctor, Auto-Import & Jump-to-Line
+    val syntaxDiagnostic: SyntaxDiagnostic? = null,
+    val errorDiagnosis: ErrorDiagnosis? = null,
+    val importHints: List<ImportHint> = emptyList(),
+    val dismissedImportHintIds: Set<String> = emptySet(),
+    val jumpToLineRequest: Pair<Int, Long>? = null,
 
     // Interactive Python Interpreter (REPL)
     val replEntries: List<TerminalEntry> = listOf(
@@ -63,6 +80,10 @@ data class IdeUiState(
     val installingPackage: String? = null,
     val packageLogs: List<String> = emptyList(),
 
+    // Storage & Cache Management
+    val cacheSizeFormatted: String = "0 B",
+    val isClearingCache: Boolean = false,
+
     val snackbarMessage: String? = null
 ) {
     val activeFile: PyFile?
@@ -75,6 +96,7 @@ data class IdeUiState(
 class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = WorkspaceRepository(application.applicationContext)
+    private val cacheManager = StorageCacheManager(application.applicationContext)
 
     private val _uiState = MutableStateFlow(IdeUiState())
     val uiState: StateFlow<IdeUiState> = _uiState.asStateFlow()
@@ -85,7 +107,10 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private var autoSaveJob: Job? = null
+    private var backgroundAnalysisJob: Job? = null
+    private val syntaxRequestCounter = AtomicLong(0L)
     private var hasRestoredPackagesForBoot = false
+    private var hasVerifiedRuntimeVersionMarker = false
 
     init {
         viewModelScope.launch {
@@ -96,6 +121,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     activeFileId = snapshot.activeFileId
                 )
             }
+            scheduleBackgroundCodeAnalysis(immediate = true)
         }
 
         viewModelScope.launch {
@@ -114,6 +140,31 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        viewModelScope.launch {
+            repository.shellHistoryFlow.collect { persistedHistory ->
+                _uiState.update { state ->
+                    if (state.shellHistory.isEmpty() && persistedHistory.isNotEmpty()) {
+                        state.copy(shellHistory = persistedHistory)
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.replHistoryFlow.collect { persistedHistory ->
+                _uiState.update { state ->
+                    if (state.replHistory.isEmpty() && persistedHistory.isNotEmpty()) {
+                        state.copy(replHistory = persistedHistory)
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+
+        refreshCacheSize()
         runtimeEngine.initialize()
     }
 
@@ -134,12 +185,56 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                         shellPendingInputPrompt = if (event.status == RuntimeStatus.READY || event.status == RuntimeStatus.ERROR) null else state.shellPendingInputPrompt
                     )
                 }
-                if (event.status == RuntimeStatus.READY && !hasRestoredPackagesForBoot) {
-                    val saved = _uiState.value.savedUserPackages
-                    if (saved.isNotEmpty()) {
-                        hasRestoredPackagesForBoot = true
-                        runtimeEngine.restoreSavedPackages(saved)
+                if (event.status == RuntimeStatus.READY) {
+                    if (!hasVerifiedRuntimeVersionMarker) {
+                        hasVerifiedRuntimeVersionMarker = true
+                        viewModelScope.launch {
+                            if (!repository.isRuntimeVersionCached()) {
+                                repository.markRuntimeVersionCached()
+                            }
+                        }
                     }
+                    if (!hasRestoredPackagesForBoot) {
+                        val saved = _uiState.value.savedUserPackages
+                        if (saved.isNotEmpty()) {
+                            hasRestoredPackagesForBoot = true
+                            runtimeEngine.restoreSavedPackages(saved)
+                        }
+                    }
+                    scheduleBackgroundCodeAnalysis(immediate = true)
+                }
+            }
+
+            is RuntimeEvent.ExecutionStoppedFast -> {
+                _uiState.update { state ->
+                    val notice = TerminalEntry.SystemNotice(text = "[Execution stopped]", isError = true)
+                    val updatedTerminal = if (state.isRunning || state.pendingInputPrompt != null) {
+                        state.terminalEntries + notice
+                    } else {
+                        state.terminalEntries
+                    }
+                    val updatedShell = if (state.shellIsRunning || state.shellPendingInputPrompt != null) {
+                        state.shellEntries + notice
+                    } else {
+                        state.shellEntries
+                    }
+                    state.copy(
+                        runtimeStatus = RuntimeStatus.READY,
+                        runtimeStatusMessage = "Python Ready",
+                        pendingInputPrompt = null,
+                        replIsEvaluating = false,
+                        replPendingInputPrompt = null,
+                        shellIsRunning = false,
+                        shellPendingInputPrompt = null,
+                        terminalEntries = updatedTerminal,
+                        shellEntries = updatedShell
+                    )
+                }
+            }
+
+            is RuntimeEvent.SyntaxCheckResult -> {
+                if (event.requestId == syntaxRequestCounter.get()) {
+                    _uiState.update { it.copy(syntaxDiagnostic = event.diagnostic) }
                 }
             }
 
@@ -172,8 +267,22 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                         pendingInputPrompt = null,
                         lastExecutionMs = event.elapsedMs,
                         lastRunSuccess = event.success,
+                        errorDiagnosis = if (event.success) null else state.errorDiagnosis,
                         terminalEntries = state.terminalEntries + statusBanner
                     )
+                }
+                if (!event.success) {
+                    val snapshot = _uiState.value
+                    val stderrText = snapshot.terminalEntries
+                        .filterIsInstance<TerminalEntry.Stderr>()
+                        .joinToString("\n") { it.text }
+                    val activeName = snapshot.activeFile?.name
+                    viewModelScope.launch {
+                        val diagnosis = withContext(Dispatchers.Default) {
+                            PythonErrorDoctor.analyzeTraceback(stderrText, activeName)
+                        }
+                        _uiState.update { it.copy(errorDiagnosis = diagnosis) }
+                    }
                 }
             }
 
@@ -271,6 +380,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     )
                 }
+                if (event.state == "installed" || event.state == "uninstalled") {
+                    scheduleBackgroundCodeAnalysis(immediate = true)
+                }
             }
 
             is RuntimeEvent.PackagePersistedChange -> {
@@ -285,6 +397,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
             is RuntimeEvent.InstalledPackagesUpdated -> {
                 _uiState.update { it.copy(installedPackages = event.packages) }
+                scheduleBackgroundCodeAnalysis(immediate = true)
             }
         }
     }
@@ -302,6 +415,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 state.copy(files = updatedFiles)
             }
             saveImmediately()
+            scheduleBackgroundCodeAnalysis()
         } else if (action == "delete") {
             _uiState.update { state ->
                 if (state.files.size <= 1) return@update state
@@ -311,6 +425,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 state.copy(files = remaining, activeFileId = newActive)
             }
             saveImmediately()
+            scheduleBackgroundCodeAnalysis()
         }
     }
 
@@ -344,6 +459,22 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(shellEntries = appendStreamEntry(it.shellEntries, isError, text)) }
     }
 
+    // Lifecycle hooks for battery optimization (called from MainActivity)
+    fun onAppForegrounded() {
+        runtimeEngine.onAppForegrounded()
+    }
+
+    fun onAppPaused() {
+        saveImmediately()
+    }
+
+    fun onAppBackgrounded() {
+        saveImmediately()
+        val state = _uiState.value
+        val activeRun = state.isRunning || state.shellIsRunning || state.replIsEvaluating
+        runtimeEngine.onAppBackgrounded(isCurrentlyRunning = activeRun)
+    }
+
     // Navigation
     fun navigateTo(screen: ActiveScreen) {
         _uiState.update {
@@ -368,11 +499,20 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(files = updatedFiles)
         }
         scheduleAutoSave()
+        scheduleBackgroundCodeAnalysis()
     }
 
     fun selectFile(fileId: String) {
-        _uiState.update { it.copy(activeFileId = fileId, activeScreen = ActiveScreen.EDITOR) }
+        _uiState.update {
+            it.copy(
+                activeFileId = fileId,
+                activeScreen = ActiveScreen.EDITOR,
+                syntaxDiagnostic = null,
+                dismissedImportHintIds = emptySet()
+            )
+        }
         saveImmediately()
+        scheduleBackgroundCodeAnalysis(immediate = true)
     }
 
     fun createFile(rawName: String, initialContent: String = "# PyCraft IDE\n\n") {
@@ -383,10 +523,13 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 files = state.files + newFile,
                 activeFileId = newFile.id,
                 activeScreen = ActiveScreen.EDITOR,
+                syntaxDiagnostic = null,
+                dismissedImportHintIds = emptySet(),
                 snackbarMessage = "Created $cleanName"
             )
         }
         saveImmediately()
+        scheduleBackgroundCodeAnalysis(immediate = true)
     }
 
     fun renameFile(fileId: String, rawNewName: String) {
@@ -402,6 +545,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         saveImmediately()
+        scheduleBackgroundCodeAnalysis()
     }
 
     fun deleteFile(fileId: String) {
@@ -417,10 +561,12 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 files = remaining,
                 activeFileId = newActiveId,
+                syntaxDiagnostic = null,
                 snackbarMessage = "Deleted $deletedName"
             )
         }
         saveImmediately()
+        scheduleBackgroundCodeAnalysis(immediate = true)
     }
 
     fun openStarterTemplate(template: StarterTemplate) {
@@ -436,10 +582,13 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 files = state.files + created,
                 activeFileId = created.id,
                 activeScreen = ActiveScreen.EDITOR,
+                syntaxDiagnostic = null,
+                dismissedImportHintIds = emptySet(),
                 snackbarMessage = "Loaded sample: ${template.title}"
             )
         }
         saveImmediately()
+        scheduleBackgroundCodeAnalysis(immediate = true)
     }
 
     fun importPyFile(uri: Uri) {
@@ -461,6 +610,63 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(snackbarMessage = if (ok) "Exported ${active.name}" else "Failed to export ${active.name}")
             }
         }
+    }
+
+    // Offline Intelligence Actions
+    fun dismissImportHint(hintId: String) {
+        _uiState.update { state ->
+            state.copy(
+                dismissedImportHintIds = state.dismissedImportHintIds + hintId,
+                importHints = state.importHints.filterNot { it.id == hintId }
+            )
+        }
+    }
+
+    fun applyImportHint(hint: ImportHint) {
+        when (hint) {
+            is ImportHint.AddStdlibImport -> {
+                val active = _uiState.value.activeFile ?: return
+                val updated = PythonImportAdvisor.insertImportAtTop(active.content, hint.moduleName)
+                if (updated != active.content) {
+                    updateActiveFileContent(updated)
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Added: import ${hint.moduleName}")
+                    }
+                }
+            }
+
+            is ImportHint.InstallThirdPartyPackage -> {
+                installPackage(hint.pipPackageName)
+                dismissImportHint(hint.id)
+            }
+        }
+    }
+
+    fun jumpToLine(lineNumber: Int) {
+        _uiState.update {
+            it.copy(
+                activeScreen = ActiveScreen.EDITOR,
+                isTerminalOverlayOpen = false,
+                jumpToLineRequest = lineNumber.coerceAtLeast(1) to System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun installMissingPackageFromErrorDoctor(packageName: String) {
+        val clean = packageName.trim()
+        if (clean.isEmpty()) return
+        installPackage(clean)
+        _uiState.update {
+            it.copy(
+                terminalEntries = it.terminalEntries + TerminalEntry.SystemNotice(
+                    text = "[Pip] Installing '$clean' — tap Run once complete..."
+                )
+            )
+        }
+    }
+
+    fun showTransientMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
     }
 
     // Script Runner Actions
@@ -491,6 +697,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 pendingInputPrompt = null,
                 lastExecutionMs = null,
                 lastRunSuccess = null,
+                errorDiagnosis = null,
                 isTerminalOverlayOpen = if (openMobileOverlay) true else it.isTerminalOverlayOpen,
                 terminalEntries = listOf(banner)
             )
@@ -524,7 +731,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
         val prompt = if (state.replNeedsMoreInput) "... " else ">>> "
         val updatedHistory = if (line.isNotBlank() && state.replHistory.lastOrNull() != line) {
-            (state.replHistory + line).takeLast(100)
+            (state.replHistory + line).takeLast(60)
         } else {
             state.replHistory
         }
@@ -537,6 +744,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 replEntries = (it.replEntries + TerminalEntry.Command(prompt = prompt, command = line)).takeLast(300),
                 replHistory = updatedHistory
             )
+        }
+        if (updatedHistory !== state.replHistory) {
+            viewModelScope.launch { repository.saveReplHistory(updatedHistory) }
         }
         runtimeEngine.runReplLine(line, state.files)
     }
@@ -557,7 +767,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetReplSession() {
         if (_uiState.value.replIsEvaluating || _uiState.value.replPendingInputPrompt != null) {
-            stopAndResetRuntime()
+            stopExecution()
             return
         }
         _uiState.update {
@@ -593,7 +803,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val updatedHistory = if (state.shellHistory.lastOrNull() != trimmed) {
-            (state.shellHistory + trimmed).takeLast(100)
+            (state.shellHistory + trimmed).takeLast(60)
         } else {
             state.shellHistory
         }
@@ -606,6 +816,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 shellEntries = (it.shellEntries + TerminalEntry.Command(prompt = prompt, command = trimmed)).takeLast(300),
                 shellHistory = updatedHistory
             )
+        }
+        if (updatedHistory !== state.shellHistory) {
+            viewModelScope.launch { repository.saveShellHistory(updatedHistory) }
         }
         runtimeEngine.runShellCommand(trimmed, state.files)
     }
@@ -624,7 +837,11 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(shellEntries = emptyList()) }
     }
 
-    // Runtime Control
+    // Runtime Control: Instant Stop (<300ms) vs Hard Reset
+    fun stopExecution() {
+        runtimeEngine.stopExecutionFast()
+    }
+
     fun stopAndResetRuntime() {
         hasRestoredPackagesForBoot = false
         _uiState.update {
@@ -638,6 +855,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 shellIsRunning = false,
                 shellPendingInputPrompt = null,
                 installingPackage = null,
+                errorDiagnosis = null,
                 terminalEntries = it.terminalEntries + TerminalEntry.SystemNotice(
                     text = "[Runtime stopped & resetting Python 3.12...]",
                     isError = true
@@ -661,7 +879,8 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 terminalEntries = emptyList(),
                 lastExecutionMs = null,
-                lastRunSuccess = null
+                lastRunSuccess = null,
+                errorDiagnosis = null
             )
         }
     }
@@ -707,7 +926,55 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(packageLogs = emptyList()) }
     }
 
-    // Editor Settings
+    // Storage & Cache Management
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            val bytes = cacheManager.calculateCacheSizeBytes()
+            _uiState.update { it.copy(cacheSizeFormatted = StorageCacheManager.formatBytes(bytes)) }
+        }
+    }
+
+    fun clearCacheAndTempFiles() {
+        if (_uiState.value.isClearingCache) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isClearingCache = true) }
+            runtimeEngine.cleanRuntimeTempFiles()
+            val result = cacheManager.clearCacheAndTempFiles()
+            val freed = StorageCacheManager.formatBytes(result.freedBytes)
+            _uiState.update {
+                it.copy(
+                    isClearingCache = false,
+                    cacheSizeFormatted = StorageCacheManager.formatBytes(result.remainingBytes),
+                    snackbarMessage = "Cleared $freed of cache & temp files (scripts preserved)."
+                )
+            }
+        }
+    }
+
+    // Editor Settings & Theme
+    fun updateThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch { repository.updateSettings { it.copy(themeMode = mode) } }
+    }
+
+    fun cycleThemeMode() {
+        val current = _uiState.value.settings.themeMode
+        val next = when (current) {
+            AppThemeMode.DARK -> AppThemeMode.LIGHT
+            AppThemeMode.LIGHT -> AppThemeMode.SYSTEM
+            AppThemeMode.SYSTEM -> AppThemeMode.DARK
+        }
+        updateThemeMode(next)
+        _uiState.update {
+            it.copy(
+                snackbarMessage = when (next) {
+                    AppThemeMode.LIGHT -> "Theme: Light Mode"
+                    AppThemeMode.DARK -> "Theme: Dark Mode"
+                    AppThemeMode.SYSTEM -> "Theme: Follow System"
+                }
+            )
+        }
+    }
+
     fun updateFontSize(sizeSp: Int) {
         viewModelScope.launch { repository.updateSettings { it.copy(fontSizeSp = sizeSp.coerceIn(12, 22)) } }
     }
@@ -732,10 +999,39 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    // Debounced 300ms background syntax check + auto-import advisor (zero main-thread blocking)
+    private fun scheduleBackgroundCodeAnalysis(immediate: Boolean = false) {
+        backgroundAnalysisJob?.cancel()
+        backgroundAnalysisJob = viewModelScope.launch {
+            if (!immediate) {
+                delay(300L)
+            }
+            val snapshot = _uiState.value
+            val active = snapshot.activeFile ?: return@launch
+            val workspaceNames = snapshot.files.map { it.name }.toSet()
+            val installedNames = (snapshot.installedPackages.map { it.name } + snapshot.savedUserPackages).toSet()
+            val dismissed = snapshot.dismissedImportHintIds
+
+            val hints = withContext(Dispatchers.Default) {
+                PythonImportAdvisor.analyze(
+                    code = active.content,
+                    workspaceFileNames = workspaceNames,
+                    installedPackageNames = installedNames
+                ).filterNot { it.id in dismissed }
+            }
+            _uiState.update { it.copy(importHints = hints) }
+
+            if (snapshot.runtimeStatus == RuntimeStatus.READY && !snapshot.isRunning) {
+                val reqId = syntaxRequestCounter.incrementAndGet()
+                runtimeEngine.checkSyntax(reqId, active.content)
+            }
+        }
+    }
+
     private fun scheduleAutoSave() {
         autoSaveJob?.cancel()
         autoSaveJob = viewModelScope.launch {
-            delay(300)
+            delay(300L)
             val state = _uiState.value
             repository.saveWorkspace(state.files, state.activeFileId)
         }

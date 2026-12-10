@@ -13,8 +13,18 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.model.InstalledPackage
 import com.example.model.PyFile
+import com.example.model.SyntaxDiagnostic
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface RuntimeEvent {
     data class StatusChanged(val status: RuntimeStatus, val message: String) : RuntimeEvent
@@ -23,6 +33,8 @@ sealed interface RuntimeEvent {
     data class ImageOutput(val base64Png: String) : RuntimeEvent
     data class InputRequested(val prompt: String) : RuntimeEvent
     data class RunFinished(val success: Boolean, val elapsedMs: Long) : RuntimeEvent
+    data object ExecutionStoppedFast : RuntimeEvent
+    data class SyntaxCheckResult(val requestId: Long, val diagnostic: SyntaxDiagnostic?) : RuntimeEvent
 
     // Interactive Python Interpreter (REPL) events
     data class ReplBanner(val banner: String) : RuntimeEvent
@@ -58,29 +70,57 @@ enum class RuntimeStatus {
 
 /**
  * Manages the headless Android WebView hosting the Pyodide WebAssembly Python 3.12 runtime.
- * Supports script execution, persistent REPL interpreter, workspace Emscripten FS shell,
- * non-blocking interactive input() across all modes, micropip package management, and clean reset.
+ * Optimized for <300ms Stop-then-Run via cooperative task cancellation with forced-teardown
+ * watchdog fallback, cached HTML bootstrap on Dispatchers.IO, and lifecycle battery pausing.
  */
 class PyodideRuntimeEngine(
     private val context: Context,
     private val onEvent: (RuntimeEvent) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var cachedRuntimeHtml: String? = null
+
     private var webView: WebView? = null
     private var pendingJsPromptResult: JsPromptResult? = null
     private var isDestroyed = false
+    private var stopWatchdogJob: Job? = null
+    private val stopAcknowledged = AtomicBoolean(false)
+    private var isPausedForBackground = false
 
     fun initialize() {
-        mainHandler.post {
-            if (isDestroyed) return@post
-            createAndLoadWebView()
+        engineScope.launch {
+            val html = loadRuntimeHtmlOnce()
+            if (html == null) {
+                mainHandler.post {
+                    onEvent(RuntimeEvent.StatusChanged(RuntimeStatus.ERROR, "Missing runtime asset: pyodide_runtime.html"))
+                }
+                return@launch
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                createAndLoadWebView(html)
+            }
+        }
+    }
+
+    private suspend fun loadRuntimeHtmlOnce(): String? {
+        cachedRuntimeHtml?.let { return it }
+        return withContext(Dispatchers.IO) {
+            try {
+                context.assets.open("pyodide_runtime.html").bufferedReader().use { it.readText() }
+                    .also { cachedRuntimeHtml = it }
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createAndLoadWebView() {
+    private fun createAndLoadWebView(html: String) {
         destroyWebViewInternal()
-
         onEvent(RuntimeEvent.StatusChanged(RuntimeStatus.LOADING, "Loading Python 3.12..."))
 
         val wv = WebView(context.applicationContext)
@@ -122,14 +162,8 @@ class PyodideRuntimeEngine(
 
         wv.webViewClient = object : WebViewClient() {}
 
-        val html = try {
-            context.assets.open("pyodide_runtime.html").bufferedReader().use { it.readText() }
-        } catch (e: Exception) {
-            onEvent(RuntimeEvent.StatusChanged(RuntimeStatus.ERROR, "Missing runtime asset: ${e.message}"))
-            return
-        }
-
         webView = wv
+        isPausedForBackground = false
         wv.loadDataWithBaseURL(
             "https://pycraft.local/",
             html,
@@ -151,27 +185,80 @@ class PyodideRuntimeEngine(
     }
 
     fun runCode(activeFile: PyFile, allFiles: List<PyFile>) {
-        mainHandler.post {
-            val wv = webView ?: return@post
+        stopWatchdogJob?.cancel()
+        engineScope.launch(Dispatchers.Default) {
             val payload = JSONObject().apply {
                 put("activeFile", activeFile.name)
                 put("code", activeFile.content)
                 put("files", buildFilesJsonArray(allFiles))
             }
             val quoted = JSONObject.quote(payload.toString())
-            wv.evaluateJavascript("window.runPythonCode($quoted);", null)
+            mainHandler.post {
+                val wv = webView ?: return@post
+                resumeWebViewIfPaused(wv)
+                wv.evaluateJavascript("window.runPythonCode($quoted);", null)
+            }
+        }
+    }
+
+    /**
+     * Fast <100ms Stop: immediately cancels pending input & active asyncio task while keeping
+     * the warm Pyodide runtime alive for instant Re-Run. If a tight native loop doesn't yield
+     * within 350ms on a background watchdog, falls back to forced WebView teardown & reload.
+     */
+    fun stopExecutionFast() {
+        stopAcknowledged.set(false)
+        stopWatchdogJob?.cancel()
+
+        mainHandler.post {
+            pendingJsPromptResult?.cancel()
+            pendingJsPromptResult = null
+            val wv = webView
+            if (wv != null) {
+                wv.evaluateJavascript("window.stopExecution && window.stopExecution();", null)
+            } else {
+                onEvent(RuntimeEvent.ExecutionStoppedFast)
+            }
+        }
+
+        stopWatchdogJob = engineScope.launch {
+            delay(350L)
+            if (!stopAcknowledged.get() && !isDestroyed) {
+                // Tight synchronous/native loop blocked JS thread -> force reset WebView
+                resetRuntime()
+            }
+        }
+    }
+
+    fun checkSyntax(requestId: Long, code: String) {
+        engineScope.launch(Dispatchers.Default) {
+            val quoted = JSONObject.quote(JSONObject.quote(code))
+            mainHandler.post {
+                val wv = webView ?: return@post
+                if (isPausedForBackground) return@post
+                wv.evaluateJavascript("window.checkPythonSyntax && window.checkPythonSyntax($requestId, $quoted);", null)
+            }
+        }
+    }
+
+    fun cleanRuntimeTempFiles() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.cleanRuntimeTempFiles && window.cleanRuntimeTempFiles();", null)
         }
     }
 
     fun runReplLine(line: String, allFiles: List<PyFile>) {
-        mainHandler.post {
-            val wv = webView ?: return@post
+        engineScope.launch(Dispatchers.Default) {
             val payload = JSONObject().apply {
                 put("line", line)
                 put("files", buildFilesJsonArray(allFiles))
             }
             val quoted = JSONObject.quote(payload.toString())
-            wv.evaluateJavascript("window.runReplLine($quoted);", null)
+            mainHandler.post {
+                val wv = webView ?: return@post
+                resumeWebViewIfPaused(wv)
+                wv.evaluateJavascript("window.runReplLine($quoted);", null)
+            }
         }
     }
 
@@ -182,14 +269,17 @@ class PyodideRuntimeEngine(
     }
 
     fun runShellCommand(command: String, allFiles: List<PyFile>) {
-        mainHandler.post {
-            val wv = webView ?: return@post
+        engineScope.launch(Dispatchers.Default) {
             val payload = JSONObject().apply {
                 put("command", command)
                 put("files", buildFilesJsonArray(allFiles))
             }
             val quoted = JSONObject.quote(payload.toString())
-            wv.evaluateJavascript("window.runShellCommand($quoted);", null)
+            mainHandler.post {
+                val wv = webView ?: return@post
+                resumeWebViewIfPaused(wv)
+                wv.evaluateJavascript("window.runShellCommand($quoted);", null)
+            }
         }
     }
 
@@ -208,15 +298,19 @@ class PyodideRuntimeEngine(
 
     fun installPackage(packageName: String) {
         mainHandler.post {
+            val wv = webView ?: return@post
+            resumeWebViewIfPaused(wv)
             val quoted = JSONObject.quote(packageName.trim())
-            webView?.evaluateJavascript("window.installPackage($quoted);", null)
+            wv.evaluateJavascript("window.installPackage($quoted);", null)
         }
     }
 
     fun uninstallPackage(packageName: String) {
         mainHandler.post {
+            val wv = webView ?: return@post
+            resumeWebViewIfPaused(wv)
             val quoted = JSONObject.quote(packageName.trim())
-            webView?.evaluateJavascript("window.uninstallPackage($quoted);", null)
+            wv.evaluateJavascript("window.uninstallPackage($quoted);", null)
         }
     }
 
@@ -237,17 +331,60 @@ class PyodideRuntimeEngine(
     }
 
     fun resetRuntime() {
+        stopWatchdogJob?.cancel()
+        engineScope.launch {
+            val html = loadRuntimeHtmlOnce() ?: return@launch
+            mainHandler.post {
+                if (isDestroyed) return@post
+                onEvent(RuntimeEvent.StatusChanged(RuntimeStatus.RESETTING, "Resetting runtime..."))
+                pendingJsPromptResult?.cancel()
+                pendingJsPromptResult = null
+                createAndLoadWebView(html)
+            }
+        }
+    }
+
+    /**
+     * Battery lifecycle hook: pauses WebView timers when the app goes to background
+     * and cancels orphaned execution loops so no zombie Python execution burns CPU.
+     */
+    fun onAppBackgrounded(isCurrentlyRunning: Boolean) {
         mainHandler.post {
-            if (isDestroyed) return@post
-            onEvent(RuntimeEvent.StatusChanged(RuntimeStatus.RESETTING, "Resetting runtime..."))
-            pendingJsPromptResult?.cancel()
-            pendingJsPromptResult = null
-            createAndLoadWebView()
+            val wv = webView ?: return@post
+            if (isCurrentlyRunning) {
+                stopExecutionFast()
+            }
+            if (!isPausedForBackground) {
+                isPausedForBackground = true
+                runCatching {
+                    wv.onPause()
+                    wv.pauseTimers()
+                }
+            }
+        }
+    }
+
+    fun onAppForegrounded() {
+        mainHandler.post {
+            val wv = webView ?: return@post
+            resumeWebViewIfPaused(wv)
+        }
+    }
+
+    private fun resumeWebViewIfPaused(wv: WebView) {
+        if (isPausedForBackground) {
+            isPausedForBackground = false
+            runCatching {
+                wv.resumeTimers()
+                wv.onResume()
+            }
         }
     }
 
     fun destroy() {
         isDestroyed = true
+        stopWatchdogJob?.cancel()
+        engineScope.cancel()
         mainHandler.post {
             destroyWebViewInternal()
         }
@@ -284,6 +421,36 @@ class PyodideRuntimeEngine(
         }
 
         @JavascriptInterface
+        fun onStopAcknowledged() {
+            stopAcknowledged.set(true)
+            stopWatchdogJob?.cancel()
+            mainHandler.post { onEvent(RuntimeEvent.ExecutionStoppedFast) }
+        }
+
+        @JavascriptInterface
+        fun onSyntaxCheckResult(requestIdStr: String, resultJson: String) {
+            val requestId = requestIdStr.toLongOrNull() ?: return
+            val diagnostic = if (resultJson.isBlank()) {
+                null
+            } else {
+                try {
+                    val obj = JSONObject(resultJson)
+                    SyntaxDiagnostic(
+                        line = obj.optInt("line", 1),
+                        column = obj.optInt("column", 1),
+                        message = obj.optString("message", "Syntax error"),
+                        errorType = obj.optString("errorType", "SyntaxError")
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            mainHandler.post {
+                onEvent(RuntimeEvent.SyntaxCheckResult(requestId, diagnostic))
+            }
+        }
+
+        @JavascriptInterface
         fun onStdout(text: String) {
             mainHandler.post { onEvent(RuntimeEvent.Stdout(text)) }
         }
@@ -305,6 +472,8 @@ class PyodideRuntimeEngine(
 
         @JavascriptInterface
         fun onRunFinished(success: Boolean, elapsedMs: Long) {
+            stopAcknowledged.set(true)
+            stopWatchdogJob?.cancel()
             mainHandler.post { onEvent(RuntimeEvent.RunFinished(success, elapsedMs)) }
         }
 
@@ -335,6 +504,8 @@ class PyodideRuntimeEngine(
 
         @JavascriptInterface
         fun onReplEvalFinished(needsMoreInput: Boolean) {
+            stopAcknowledged.set(true)
+            stopWatchdogJob?.cancel()
             mainHandler.post { onEvent(RuntimeEvent.ReplEvalFinished(needsMoreInput)) }
         }
 
@@ -365,6 +536,8 @@ class PyodideRuntimeEngine(
 
         @JavascriptInterface
         fun onShellCommandFinished(cwd: String, success: Boolean) {
+            stopAcknowledged.set(true)
+            stopWatchdogJob?.cancel()
             mainHandler.post { onEvent(RuntimeEvent.ShellCommandFinished(cwd, success)) }
         }
 
