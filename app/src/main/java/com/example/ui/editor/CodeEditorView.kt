@@ -49,11 +49,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -125,6 +130,28 @@ fun CodeEditorView(
             if (value.text[i] == '\n') line++
         }
         line
+    }
+
+    // Subtle VS Code-style offending token range (null on blank lines, suppressed incomplete blocks, or toggle OFF)
+    val errorTokenRange = remember(
+        value.text,
+        syntaxDiagnostic,
+        activeLineIndex,
+        settings.liveSyntaxErrors
+    ) {
+        PythonSyntaxHighlighter.resolveErrorTokenRange(
+            code = value.text,
+            diagnostic = syntaxDiagnostic,
+            activeLineIndex0 = activeLineIndex,
+            enabled = settings.liveSyntaxErrors
+        )
+    }
+    val effectiveDiagnostic = if (errorTokenRange != null) syntaxDiagnostic else null
+
+    LaunchedEffect(effectiveDiagnostic) {
+        if (effectiveDiagnostic == null) {
+            showErrorHintBanner = false
+        }
     }
 
     val fontSizeSp = settings.fontSizeSp.sp
@@ -303,8 +330,8 @@ fun CodeEditorView(
         }
 
         // Concise 1-line dismissible syntax error hint when user taps error indicator
-        AnimatedVisibility(visible = showErrorHintBanner && syntaxDiagnostic != null) {
-            syntaxDiagnostic?.let { diag ->
+        AnimatedVisibility(visible = showErrorHintBanner && effectiveDiagnostic != null) {
+            effectiveDiagnostic?.let { diag ->
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier
@@ -375,9 +402,7 @@ fun CodeEditorView(
             LaunchedEffect(
                 value.text,
                 ideColors.syntax,
-                visibleLineWindow,
-                syntaxDiagnostic?.line,
-                errorColor
+                visibleLineWindow
             ) {
                 val isTextEdit = value.text != lastHighlightedText
                 if (isTextEdit && value.text.length > 160) {
@@ -394,9 +419,7 @@ fun CodeEditorView(
                         PythonSyntaxHighlighter.highlight(
                             code = value.text,
                             palette = ideColors.syntax,
-                            viewportCharRange = startChar..endChar,
-                            errorLine = syntaxDiagnostic?.line,
-                            errorColor = errorColor
+                            viewportCharRange = startChar..endChar
                         )
                     }.getOrElse { err ->
                         Log.w("PyCraftEditor", "Syntax highlight fallback triggered", err)
@@ -452,7 +475,7 @@ fun CodeEditorView(
                         }
 
                         val isActive = lineIdx == activeLineIndex
-                        val isErrorLine = syntaxDiagnostic?.line == lineNum
+                        val isErrorLine = effectiveDiagnostic?.line == lineNum
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -471,9 +494,9 @@ fun CodeEditorView(
                             if (isErrorLine) {
                                 Box(
                                     modifier = Modifier
-                                        .size(6.dp)
+                                        .size(5.dp)
                                         .clip(CircleShape)
-                                        .background(errorColor)
+                                        .background(errorColor.copy(alpha = 0.85f))
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                             }
@@ -483,11 +506,11 @@ fun CodeEditorView(
                                     fontFamily = CodeFontFamily,
                                     fontSize = (settings.fontSizeSp - 1).coerceAtLeast(10).sp,
                                     lineHeight = lineHeightSp,
-                                    fontWeight = if (isActive || isErrorLine) FontWeight.Bold else FontWeight.Normal,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
                                     textAlign = TextAlign.End
                                 ),
                                 color = when {
-                                    isErrorLine -> errorColor
+                                    isErrorLine -> errorColor.copy(alpha = 0.9f)
                                     isActive -> MaterialTheme.colorScheme.primary
                                     else -> mutedColor
                                 }
@@ -529,11 +552,52 @@ fun CodeEditorView(
                             }
 
                             drawLineHighlight(activeLineIndex, ideColors.activeLineHighlight)
-                            syntaxDiagnostic?.line?.let { errLine ->
-                                drawLineHighlight(errLine - 1, ideColors.errorLineHighlight)
-                            }
                             highlightedJumpLine?.let { jumpLine ->
                                 drawLineHighlight(jumpLine - 1, ideColors.jumpLineHighlight)
+                            }
+                        }
+                        .drawWithContent {
+                            drawContent()
+                            // Subtle VS Code-style wavy red underline directly under the offending token only
+                            val tokenRange = errorTokenRange ?: return@drawWithContent
+                            val layout = textLayoutResult ?: return@drawWithContent
+                            val layoutLen = layout.layoutInput.text.length
+                            if (layout.lineCount <= 0 || tokenRange.first < 0 || tokenRange.last >= layoutLen) {
+                                return@drawWithContent
+                            }
+                            runCatching {
+                                val leftPadPx = 12.dp.toPx()
+                                val topPadPx = 12.dp.toPx()
+                                val startBox = layout.getBoundingBox(tokenRange.first)
+                                val endBox = layout.getBoundingBox(tokenRange.last)
+                                val startX = startBox.left + leftPadPx
+                                val endX = (if (endBox.top == startBox.top) endBox.right else startBox.right) + leftPadPx
+                                val minWidthPx = 6.dp.toPx()
+                                val finalEndX = maxOf(endX, startX + minWidthPx)
+                                val baseY = startBox.bottom + topPadPx - 1.5.dp.toPx()
+
+                                val waveStep = 3.dp.toPx()
+                                val waveAmp = 1.2.dp.toPx()
+                                val path = Path()
+                                var x = startX
+                                var up = true
+                                path.moveTo(x, baseY)
+                                while (x < finalEndX) {
+                                    val nextX = (x + waveStep).coerceAtMost(finalEndX)
+                                    val y = if (up) baseY - waveAmp else baseY + waveAmp
+                                    path.lineTo(nextX, y)
+                                    x = nextX
+                                    up = !up
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = errorColor.copy(alpha = 0.85f),
+                                    style = Stroke(
+                                        width = 1.25.dp.toPx(),
+                                        cap = StrokeCap.Round,
+                                        join = StrokeJoin.Round
+                                    )
+                                )
                             }
                         }
                         .padding(start = 12.dp, end = 24.dp, top = 12.dp, bottom = 140.dp),

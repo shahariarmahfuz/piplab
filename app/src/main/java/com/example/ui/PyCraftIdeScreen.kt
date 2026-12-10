@@ -662,6 +662,7 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
             onWordWrapChange = { viewModel.updateWordWrap(it) },
             onAmoledBlackChange = { viewModel.updateAmoledBlack(it) },
             onAutoClosePairsChange = { viewModel.updateAutoClosePairs(it) },
+            onLiveSyntaxErrorsChange = { viewModel.updateLiveSyntaxErrors(it) },
             onDismiss = { showSettingsDialog = false }
         )
     }

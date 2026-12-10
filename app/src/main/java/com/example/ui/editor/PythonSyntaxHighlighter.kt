@@ -8,7 +8,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextDecoration
+import com.example.model.SyntaxDiagnostic
 import com.example.ui.theme.OneDarkSyntaxPalette
 import com.example.ui.theme.SyntaxPalette
 
@@ -214,28 +214,126 @@ object PythonSyntaxHighlighter {
             i++
         }
 
-        // Apply crisp red underline on syntax error line if present
-        if (errorLine != null && errorLine >= 1 && errorColor != null) {
-            val lineRange = findLineCharRange(code, errorLine)
-            if (lineRange != null && lineRange.first < lineRange.last) {
-                val trimStart = (lineRange.first until lineRange.last)
-                    .firstOrNull { !code[it].isWhitespace() } ?: lineRange.first
-                if (trimStart < lineRange.last) {
-                    builder.addStyle(
-                        SpanStyle(
-                            textDecoration = TextDecoration.Underline,
-                            background = errorColor.copy(alpha = 0.14f)
-                        ),
-                        trimStart,
-                        lineRange.last
-                    )
+        builder.toAnnotatedString()
+    } catch (_: Exception) {
+        AnnotatedString(code)
+    }
+
+    /**
+     * Resolves the exact offending token character range (start inclusive, end exclusive)
+     * for a [SyntaxDiagnostic], applying VS Code-style distraction-free rules:
+     * - Returns null when [enabled] is false or [diagnostic] is null.
+     * - Never highlights blank or whitespace-only lines.
+     * - Suppresses false-alarm errors while the user is actively editing an incomplete
+     *   block immediately after a block header (`try:`, `except ...:`, `if ...:`, `for ...:`, `def ...:`, etc.).
+     */
+    fun resolveErrorTokenRange(
+        code: String,
+        diagnostic: SyntaxDiagnostic?,
+        activeLineIndex0: Int,
+        enabled: Boolean = true
+    ): IntRange? = try {
+        if (!enabled || diagnostic == null || code.isEmpty() || diagnostic.line < 1) return null
+
+        val lines = code.split("\n")
+        val targetLineIdx = (diagnostic.line - 1).coerceIn(0, lines.lastIndex)
+
+        // 1. Suppress false-alarm errors while actively editing an incomplete block after a block header
+        if (shouldSuppressIncompleteBlock(lines, targetLineIdx, activeLineIndex0, diagnostic)) {
+            return null
+        }
+
+        // 2. Never highlight blank or whitespace-only lines
+        val lineRange = findLineCharRange(code, diagnostic.line) ?: return null
+        val lineStart = lineRange.first.coerceIn(0, code.length)
+        val lineEnd = lineRange.last.coerceIn(lineStart, code.length)
+        if (lineStart >= lineEnd) return null
+
+        var firstNonWs = lineStart
+        while (firstNonWs < lineEnd && code[firstNonWs].isWhitespace()) firstNonWs++
+        if (firstNonWs >= lineEnd) return null // whitespace-only line
+
+        var lastNonWs = lineEnd - 1
+        while (lastNonWs > firstNonWs && code[lastNonWs].isWhitespace()) lastNonWs--
+
+        // 3. Locate the offending token around the 1-based column reported by ast.parse()
+        val rawColOffset = lineStart + (diagnostic.column - 1).coerceAtLeast(0)
+        var anchor = rawColOffset.coerceIn(firstNonWs, lastNonWs)
+
+        if (code[anchor].isWhitespace()) {
+            // Prefer nearest non-whitespace token on the same line
+            var right = anchor
+            while (right <= lastNonWs && code[right].isWhitespace()) right++
+            anchor = if (right <= lastNonWs) {
+                right
+            } else {
+                var left = anchor
+                while (left >= firstNonWs && code[left].isWhitespace()) left--
+                left.coerceAtLeast(firstNonWs)
+            }
+        }
+
+        val ch = code[anchor]
+        val tokenStart: Int
+        val tokenEndExclusive: Int
+        if (ch.isLetterOrDigit() || ch == '_') {
+            var s = anchor
+            while (s > firstNonWs && (code[s - 1].isLetterOrDigit() || code[s - 1] == '_')) s--
+            var e = anchor + 1
+            while (e <= lastNonWs && (code[e].isLetterOrDigit() || code[e] == '_')) e++
+            tokenStart = s
+            tokenEndExclusive = e
+        } else {
+            // Compact non-word token (punctuation/operator), max 2 chars
+            tokenStart = anchor
+            tokenEndExclusive = (anchor + 1).coerceAtMost(lastNonWs + 1)
+        }
+
+        if (tokenStart in 0 until tokenEndExclusive && tokenEndExclusive <= code.length) {
+            tokenStart until tokenEndExclusive
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private val BLOCK_HEADER_REGEX = Regex(
+        """^\s*(?:(?:async\s+)?(?:def|for|with)\b.*|(?:if|elif|while|class)\b.+|else|try|finally|except(?:\b.*)?):\s*(?:#.*)?$"""
+    )
+
+    private fun shouldSuppressIncompleteBlock(
+        lines: List<String>,
+        targetLineIdx: Int,
+        activeLineIndex0: Int,
+        diagnostic: SyntaxDiagnostic
+    ): Boolean {
+        val safeActive = activeLineIndex0.coerceIn(0, lines.lastIndex)
+        val activeLine = lines[safeActive]
+        val msgLower = diagnostic.message.lowercase()
+        val isIncompleteBlockMsg = msgLower.contains("expected an indented block") ||
+            msgLower.contains("unexpected eof") ||
+            msgLower.contains("incomplete input") ||
+            msgLower.contains("expected 'except' or 'finally'")
+
+        // Case A: Cursor is on a blank/whitespace line immediately following a block header
+        if (activeLine.isBlank()) {
+            var prevNonBlank = safeActive - 1
+            while (prevNonBlank >= 0 && lines[prevNonBlank].isBlank()) prevNonBlank--
+            if (prevNonBlank >= 0 && BLOCK_HEADER_REGEX.matches(lines[prevNonBlank])) {
+                // Suppress when error points to that block header, the empty editing line, or right below it
+                if (targetLineIdx in prevNonBlank..(safeActive + 1)) {
+                    return true
                 }
             }
         }
 
-        builder.toAnnotatedString()
-    } catch (_: Exception) {
-        AnnotatedString(code)
+        // Case B: Cursor is directly on a block header line that was just typed (no body yet)
+        if (isIncompleteBlockMsg && BLOCK_HEADER_REGEX.matches(activeLine) && targetLineIdx in safeActive..(safeActive + 1)) {
+            return true
+        }
+
+        return false
     }
 
     private fun findLineCharRange(code: String, targetLine1Based: Int): IntRange? {

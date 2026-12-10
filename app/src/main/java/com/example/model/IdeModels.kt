@@ -21,6 +21,7 @@ data class EditorSettings(
     val wordWrap: Boolean = false,
     val amoledBlack: Boolean = false,
     val autoClosePairs: Boolean = true,
+    val liveSyntaxErrors: Boolean = true,
     val themeMode: AppThemeMode = AppThemeMode.DARK
 )
 

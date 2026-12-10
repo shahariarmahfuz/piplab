@@ -59,6 +59,7 @@ fun EditorSettingsDialog(
     onWordWrapChange: (Boolean) -> Unit,
     onAmoledBlackChange: (Boolean) -> Unit,
     onAutoClosePairsChange: (Boolean) -> Unit,
+    onLiveSyntaxErrorsChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val ideColors = LocalIdeColors.current
@@ -271,6 +272,30 @@ fun EditorSettingsDialog(
                         checked = settings.autoClosePairs,
                         onCheckedChange = onAutoClosePairsChange,
                         modifier = Modifier.testTag("settings_auto_close_switch")
+                    )
+                }
+
+                // Live Syntax Error Indicators toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = stringResource(R.string.settings_live_syntax_errors),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_live_syntax_errors_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.liveSyntaxErrors,
+                        onCheckedChange = onLiveSyntaxErrorsChange,
+                        modifier = Modifier.testTag("settings_live_syntax_errors_switch")
                     )
                 }
 

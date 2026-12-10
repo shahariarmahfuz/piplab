@@ -83,6 +83,8 @@
     <string name="settings_amoled_theme_desc">Pure black surfaces for OLED screens</string>
     <string name="settings_auto_close_pairs">Auto-close brackets &amp; quotes</string>
     <string name="settings_auto_close_pairs_desc">Smartly pair (), [], {}, \"\", and \'\' with skip-over and selection wrap</string>
+    <string name="settings_live_syntax_errors">Live Syntax Error Indicators</string>
+    <string name="settings_live_syntax_errors_desc">Show subtle wavy underlines and gutter dots for syntax errors</string>
     <string name="settings_storage_title">Storage &amp; Cache</string>
     <string name="settings_clear_cache">Clear Cache &amp; Temp Files</string>
     <string name="settings_clear_cache_desc">Preserves all saved scripts and installed packages</string>

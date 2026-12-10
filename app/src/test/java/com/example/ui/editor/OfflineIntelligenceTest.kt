@@ -4,6 +4,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.example.model.ImportHint
 import com.example.model.SymbolKind
+import com.example.model.SyntaxDiagnostic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -289,5 +290,59 @@ class OfflineIntelligenceTest {
         assertEquals("\ntry:", PythonSyntaxHighlighter.highlight("\ntry:", viewportCharRange = 0..5).text)
         assertEquals(null to emptyList<Any>(), PythonIntelliSenseEngine.getCompletions("try:", 0))
         assertEquals(null to emptyList<Any>(), PythonIntelliSenseEngine.getCompletions("", 0))
+    }
+
+    @Test
+    fun errorTokenRangeNeverHighlightsBlankLinesOrIncompleteBlocks() {
+        // 1. Blank/whitespace-only line never highlighted
+        val blankCode = "x = 1\n    \ny = 2"
+        val blankDiag = SyntaxDiagnostic(line = 2, column = 1, message = "invalid syntax")
+        assertNull(
+            PythonSyntaxHighlighter.resolveErrorTokenRange(
+                code = blankCode,
+                diagnostic = blankDiag,
+                activeLineIndex0 = 0,
+                enabled = true
+            )
+        )
+
+        // 2. Incomplete block after `try:` / `if ...:` / `def ...:` suppressed while editing empty body line
+        val incompleteTry = "try:\n    "
+        val tryDiag = SyntaxDiagnostic(
+            line = 1,
+            column = 1,
+            message = "expected an indented block after 'try' statement on line 1",
+            errorType = "IndentationError"
+        )
+        assertNull(
+            PythonSyntaxHighlighter.resolveErrorTokenRange(
+                code = incompleteTry,
+                diagnostic = tryDiag,
+                activeLineIndex0 = 1,
+                enabled = true
+            )
+        )
+
+        // 3. Real syntax error highlights only the offending token, not the entire line
+        val badCode = "result = 10 + unknown_tok =="
+        val realDiag = SyntaxDiagnostic(line = 1, column = 15, message = "invalid syntax")
+        val tokenRange = PythonSyntaxHighlighter.resolveErrorTokenRange(
+            code = badCode,
+            diagnostic = realDiag,
+            activeLineIndex0 = 0,
+            enabled = true
+        )
+        assertNotNull(tokenRange)
+        assertEquals("unknown_tok", badCode.substring(tokenRange!!.first, tokenRange.last + 1))
+
+        // 4. Disabled via Settings toggle returns null
+        assertNull(
+            PythonSyntaxHighlighter.resolveErrorTokenRange(
+                code = badCode,
+                diagnostic = realDiag,
+                activeLineIndex0 = 0,
+                enabled = false
+            )
+        )
     }
 }

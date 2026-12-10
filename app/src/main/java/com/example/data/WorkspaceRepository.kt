@@ -45,6 +45,7 @@ class WorkspaceRepository(private val context: Context) {
         val WORD_WRAP = booleanPreferencesKey("word_wrap")
         val AMOLED_BLACK = booleanPreferencesKey("amoled_black")
         val AUTO_CLOSE_PAIRS = booleanPreferencesKey("auto_close_pairs")
+        val LIVE_SYNTAX_ERRORS = booleanPreferencesKey("live_syntax_errors")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val SAVED_PACKAGES = stringSetPreferencesKey("saved_user_packages")
         val SHELL_HISTORY_JSON = stringPreferencesKey("shell_history_json")
@@ -122,6 +123,7 @@ class WorkspaceRepository(private val context: Context) {
             wordWrap = prefs[Keys.WORD_WRAP] ?: false,
             amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
             autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true,
+            liveSyntaxErrors = prefs[Keys.LIVE_SYNTAX_ERRORS] ?: true,
             themeMode = parseThemeMode(prefs[Keys.THEME_MODE])
         )
     }
@@ -134,6 +136,7 @@ class WorkspaceRepository(private val context: Context) {
                 wordWrap = prefs[Keys.WORD_WRAP] ?: false,
                 amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
                 autoClosePairs = prefs[Keys.AUTO_CLOSE_PAIRS] ?: true,
+                liveSyntaxErrors = prefs[Keys.LIVE_SYNTAX_ERRORS] ?: true,
                 themeMode = parseThemeMode(prefs[Keys.THEME_MODE])
             )
             val updated = transform(current)
@@ -142,6 +145,7 @@ class WorkspaceRepository(private val context: Context) {
             prefs[Keys.WORD_WRAP] = updated.wordWrap
             prefs[Keys.AMOLED_BLACK] = updated.amoledBlack
             prefs[Keys.AUTO_CLOSE_PAIRS] = updated.autoClosePairs
+            prefs[Keys.LIVE_SYNTAX_ERRORS] = updated.liveSyntaxErrors
             prefs[Keys.THEME_MODE] = updated.themeMode.name
         }
     }

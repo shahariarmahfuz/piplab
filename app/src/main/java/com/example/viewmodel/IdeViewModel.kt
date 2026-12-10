@@ -108,6 +108,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var autoSaveJob: Job? = null
     private var backgroundAnalysisJob: Job? = null
+    private var syntaxCheckJob: Job? = null
     private val syntaxRequestCounter = AtomicLong(0L)
     private var hasRestoredPackagesForBoot = false
     private var hasVerifiedRuntimeVersionMarker = false
@@ -995,11 +996,22 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.updateSettings { it.copy(autoClosePairs = enabled) } }
     }
 
+    fun updateLiveSyntaxErrors(enabled: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(liveSyntaxErrors = enabled) } }
+        if (!enabled) {
+            syntaxCheckJob?.cancel()
+            syntaxRequestCounter.incrementAndGet()
+            _uiState.update { it.copy(syntaxDiagnostic = null) }
+        } else {
+            scheduleSyntaxCheck(immediate = true)
+        }
+    }
+
     fun consumeSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
-    // Debounced 300ms background syntax check + auto-import advisor (zero main-thread blocking)
+    // Background auto-import advisor (300ms) + calm live syntax check (1100ms debounce so errors don't flash while typing)
     private fun scheduleBackgroundCodeAnalysis(immediate: Boolean = false) {
         backgroundAnalysisJob?.cancel()
         backgroundAnalysisJob = viewModelScope.launch {
@@ -1020,7 +1032,25 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 ).filterNot { it.id in dismissed }
             }
             _uiState.update { it.copy(importHints = hints) }
+        }
+        scheduleSyntaxCheck(immediate = immediate)
+    }
 
+    private fun scheduleSyntaxCheck(immediate: Boolean = false) {
+        syntaxCheckJob?.cancel()
+        if (!_uiState.value.settings.liveSyntaxErrors) {
+            if (_uiState.value.syntaxDiagnostic != null) {
+                _uiState.update { it.copy(syntaxDiagnostic = null) }
+            }
+            return
+        }
+        syntaxCheckJob = viewModelScope.launch {
+            if (!immediate) {
+                delay(1100L)
+            }
+            val snapshot = _uiState.value
+            if (!snapshot.settings.liveSyntaxErrors) return@launch
+            val active = snapshot.activeFile ?: return@launch
             if (snapshot.runtimeStatus == RuntimeStatus.READY && !snapshot.isRunning) {
                 val reqId = syntaxRequestCounter.incrementAndGet()
                 runtimeEngine.checkSyntax(reqId, active.content)
