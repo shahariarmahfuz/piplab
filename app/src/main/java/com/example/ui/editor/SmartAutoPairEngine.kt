@@ -52,10 +52,10 @@ object SmartAutoPairEngine {
         current: TextFieldValue,
         tabSize: Int,
         autoCloseEnabled: Boolean
-    ): TextFieldValue {
+    ): TextFieldValue = try {
         // Never rewrite while Android IME has an active composing span
         if (current.composition != null) {
-            return current
+            return clampSelection(current)
         }
 
         val oldText = previous.text
@@ -66,7 +66,10 @@ object SmartAutoPairEngine {
             val selStart = previous.selection.min.coerceIn(0, oldText.length)
             val selEnd = previous.selection.max.coerceIn(selStart, oldText.length)
             val replacedLen = selEnd - selStart
-            if (newText.length == oldText.length - replacedLen + 1 && current.selection.start == selStart + 1) {
+            if (newText.length == oldText.length - replacedLen + 1 &&
+                current.selection.start == selStart + 1 &&
+                selStart in newText.indices
+            ) {
                 val insertedChar = newText[selStart]
                 val expectedPrefix = oldText.substring(0, selStart)
                 val expectedSuffix = oldText.substring(selEnd)
@@ -101,7 +104,10 @@ object SmartAutoPairEngine {
                     // 2b. Opening/closing bracket or quote -> Context-aware Auto-Pair / Skip-Over
                     if (autoCloseEnabled && (insertedChar in OPEN_TO_CLOSE || insertedChar in CLOSING_BRACKETS)) {
                         return applyCharInput(
-                            base = previous.copy(selection = TextRange(insertPos), composition = null),
+                            base = previous.copy(
+                                selection = TextRange(insertPos.coerceIn(0, oldText.length)),
+                                composition = null
+                            ),
                             ch = insertedChar,
                             autoCloseEnabled = true
                         )
@@ -111,7 +117,7 @@ object SmartAutoPairEngine {
         }
 
         // Case 3: Pure single-character Backspace at collapsed cursor -> Smart Pair Deletion & Smart Indent Dedent
-        if (previous.selection.collapsed && current.selection.collapsed && newText.length == oldText.length - 1) {
+        if (previous.selection.collapsed && current.selection.collapsed && oldText.isNotEmpty() && newText.length == oldText.length - 1) {
             val oldCursor = previous.selection.start
             if (oldCursor in 1..oldText.length && current.selection.start == oldCursor - 1) {
                 val matchesBackspace = oldText.regionMatches(0, newText, 0, oldCursor - 1) &&
@@ -129,7 +135,9 @@ object SmartAutoPairEngine {
             }
         }
 
-        return current
+        clampSelection(current)
+    } catch (_: Exception) {
+        clampSelection(current)
     }
 
     /**
@@ -139,7 +147,7 @@ object SmartAutoPairEngine {
         current: TextFieldValue,
         symbol: String,
         autoCloseEnabled: Boolean
-    ): TextFieldValue {
+    ): TextFieldValue = try {
         if (symbol.length == 1 && autoCloseEnabled) {
             val ch = symbol[0]
             if (!current.selection.collapsed && ch in OPEN_TO_CLOSE) {
@@ -149,7 +157,9 @@ object SmartAutoPairEngine {
                 return applyCharInput(current, ch, autoCloseEnabled = true)
             }
         }
-        return SmartIndentHelper.insertAtCursor(current, symbol).copy(composition = null)
+        clampSelection(SmartIndentHelper.insertAtCursor(current, symbol).copy(composition = null))
+    } catch (_: Exception) {
+        clampSelection(current)
     }
 
     /**
@@ -211,7 +221,7 @@ object SmartAutoPairEngine {
             return if (after == ch) {
                 TextFieldValue(
                     text = text,
-                    selection = TextRange(cursor + 1),
+                    selection = TextRange((cursor + 1).coerceIn(0, text.length)),
                     composition = null
                 )
             } else {
@@ -225,7 +235,7 @@ object SmartAutoPairEngine {
             if (after == ch) {
                 return TextFieldValue(
                     text = text,
-                    selection = TextRange(cursor + 1),
+                    selection = TextRange((cursor + 1).coerceIn(0, text.length)),
                     composition = null
                 )
             }
@@ -328,15 +338,16 @@ object SmartAutoPairEngine {
                 if (wasClosingQuote) return current
             }
             val newCursor = oldCursor - 1
+            if (newCursor !in current.text.indices) return clampSelection(current)
             val cleaned = current.text.removeRange(newCursor, newCursor + 1)
             return TextFieldValue(
                 text = cleaned,
-                selection = TextRange(newCursor),
+                selection = TextRange(newCursor.coerceIn(0, cleaned.length)),
                 composition = null
             )
         }
 
-        return current
+        return clampSelection(current)
     }
 
     /**
@@ -488,15 +499,28 @@ object SmartAutoPairEngine {
         insertion: String,
         cursorOffset: Int
     ): TextFieldValue {
+        val safeCursor = cursor.coerceIn(0, text.length)
         val updated = buildString(text.length + insertion.length) {
-            append(text, 0, cursor)
+            append(text, 0, safeCursor)
             append(insertion)
-            append(text, cursor, text.length)
+            append(text, safeCursor, text.length)
         }
+        val nextCursor = (safeCursor + cursorOffset).coerceIn(0, updated.length)
         return TextFieldValue(
             text = updated,
-            selection = TextRange(cursor + cursorOffset),
+            selection = TextRange(nextCursor),
             composition = null
         )
+    }
+
+    private fun clampSelection(value: TextFieldValue): TextFieldValue {
+        val len = value.text.length
+        val start = value.selection.start.coerceIn(0, len)
+        val end = value.selection.end.coerceIn(0, len)
+        return if (start == value.selection.start && end == value.selection.end) {
+            value
+        } else {
+            value.copy(selection = TextRange(start, end))
+        }
     }
 }

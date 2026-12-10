@@ -197,4 +197,97 @@ class OfflineIntelligenceTest {
         assertEquals("if x > 5:\n    ", afterBackspace!!.text)
         assertEquals(TextRange(14), afterBackspace.selection)
     }
+
+    @Test
+    fun enterAtIndexZeroBeforeTryDoesNotCrashAndInsertsCleanBlankLine() {
+        val before = TextFieldValue("try:\n    print('ok')", TextRange(0))
+        val rawEnter = TextFieldValue("\ntry:\n    print('ok')", TextRange(1))
+
+        val processed = SmartAutoPairEngine.processImeChange(
+            previous = before,
+            current = rawEnter,
+            tabSize = 4,
+            autoCloseEnabled = true
+        )
+
+        assertEquals("\ntry:\n    print('ok')", processed.text)
+        assertEquals(TextRange(1), processed.selection)
+    }
+
+    @Test
+    fun enterAtIndexZeroOnEmptyDocumentIsSafe() {
+        val empty = TextFieldValue("", TextRange(0))
+        val rawEnter = TextFieldValue("\n", TextRange(1))
+
+        val processed = SmartAutoPairEngine.processImeChange(
+            previous = empty,
+            current = rawEnter,
+            tabSize = 4,
+            autoCloseEnabled = true
+        )
+
+        assertEquals("\n", processed.text)
+        assertEquals(TextRange(1), processed.selection)
+    }
+
+    @Test
+    fun enterAtEndOfTryStillAutoIndentsAndAutoColons() {
+        val withColon = TextFieldValue("try:", TextRange(4))
+        val rawEnter1 = TextFieldValue("try:\n", TextRange(5))
+        val res1 = SmartAutoPairEngine.processImeChange(withColon, rawEnter1, tabSize = 4, autoCloseEnabled = true)
+        assertEquals("try:\n    ", res1.text)
+        assertEquals(TextRange(9), res1.selection)
+
+        val withoutColon = TextFieldValue("try", TextRange(3))
+        val rawEnter2 = TextFieldValue("try\n", TextRange(4))
+        val res2 = SmartAutoPairEngine.processImeChange(withoutColon, rawEnter2, tabSize = 4, autoCloseEnabled = true)
+        assertEquals("try:\n    ", res2.text)
+        assertEquals(TextRange(9), res2.selection)
+    }
+
+    @Test
+    fun boundaryEditsAtStartAndEndOfDocumentNeverCrash() {
+        // Backspace at index 0 (no-op change from IME)
+        val atStart = TextFieldValue("try:", TextRange(0))
+        val sameAtStart = SmartAutoPairEngine.processImeChange(atStart, atStart, tabSize = 4, autoCloseEnabled = true)
+        assertEquals("try:", sameAtStart.text)
+        assertEquals(TextRange(0), sameAtStart.selection)
+
+        // Backspace on empty document
+        val empty = TextFieldValue("", TextRange(0))
+        val stillEmpty = SmartAutoPairEngine.processImeChange(empty, empty, tabSize = 4, autoCloseEnabled = true)
+        assertEquals("", stillEmpty.text)
+        assertEquals(TextRange(0), stillEmpty.selection)
+
+        // Select All + Delete
+        val allSelected = TextFieldValue("try:\n    pass", TextRange(0, 13))
+        val deletedAll = SmartAutoPairEngine.processImeChange(allSelected, empty, tabSize = 4, autoCloseEnabled = true)
+        assertEquals("", deletedAll.text)
+        assertEquals(TextRange(0), deletedAll.selection)
+
+        // Tab & bracket at index 0 and EOF
+        val tabAtZero = SmartAutoPairEngine.insertSymbol(atStart, "    ", autoCloseEnabled = true)
+        assertEquals("    try:", tabAtZero.text)
+        assertEquals(TextRange(4), tabAtZero.selection)
+
+        val parenAtEof = SmartAutoPairEngine.insertSymbol(TextFieldValue("x", TextRange(1)), "(", autoCloseEnabled = true)
+        assertEquals("x()", parenAtEof.text)
+        assertEquals(TextRange(2), parenAtEof.selection)
+
+        // Undo right after line-1 Enter at index 0
+        val undoManager = EditorUndoRedoManager()
+        undoManager.reset(atStart)
+        val afterEnter = SmartAutoPairEngine.processImeChange(atStart, TextFieldValue("\ntry:", TextRange(1)), 4, true)
+        undoManager.recordChange(atStart, afterEnter, nowMs = 1000L)
+        val undone = undoManager.undo(afterEnter)
+        assertNotNull(undone)
+        assertEquals("try:", undone!!.text)
+        assertEquals(TextRange(0), undone.selection)
+
+        // Syntax highlighter & IntelliSense on empty, single newline, and cursor=0
+        assertEquals("", PythonSyntaxHighlighter.highlight("", viewportCharRange = 0..0).text)
+        assertEquals("\ntry:", PythonSyntaxHighlighter.highlight("\ntry:", viewportCharRange = 0..5).text)
+        assertEquals(null to emptyList<Any>(), PythonIntelliSenseEngine.getCompletions("try:", 0))
+        assertEquals(null to emptyList<Any>(), PythonIntelliSenseEngine.getCompletions("", 0))
+    }
 }

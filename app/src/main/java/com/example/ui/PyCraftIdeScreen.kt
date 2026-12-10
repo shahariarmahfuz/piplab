@@ -161,18 +161,25 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
     var undoRedoVersion by remember(activeFile?.id) { mutableIntStateOf(0) }
 
     fun applyEditorChange(updated: TextFieldValue, forceNewUndoGroup: Boolean = false) {
+        val len = updated.text.length
+        val safeUpdated = updated.copy(
+            selection = TextRange(
+                updated.selection.start.coerceIn(0, len),
+                updated.selection.end.coerceIn(0, len)
+            )
+        )
         val previous = editorTextFieldValue
-        if (previous.text != updated.text) {
+        if (previous.text != safeUpdated.text) {
             undoRedoManager.recordChange(
                 previous = previous,
-                next = updated,
+                next = safeUpdated,
                 forceNewGroup = forceNewUndoGroup
             )
             undoRedoVersion++
         }
-        editorTextFieldValue = updated
-        if (previous.text != updated.text) {
-            viewModel.updateActiveFileContent(updated.text)
+        editorTextFieldValue = safeUpdated
+        if (previous.text != safeUpdated.text) {
+            viewModel.updateActiveFileContent(safeUpdated.text)
         }
     }
 
@@ -203,7 +210,9 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
         val snapshotText = editorTextFieldValue.text
         val snapshotCursor = editorTextFieldValue.selection.start
         val (ctx, items) = withContext(Dispatchers.Default) {
-            PythonIntelliSenseEngine.getCompletions(snapshotText, snapshotCursor)
+            runCatching {
+                PythonIntelliSenseEngine.getCompletions(snapshotText, snapshotCursor)
+            }.getOrElse { null to emptyList() }
         }
         completionContext = ctx
         completionItems = items
@@ -447,11 +456,14 @@ fun PyCraftIdeScreen(viewModel: IdeViewModel) {
                                             )
                                         },
                                         onCopy = {
+                                            val text = editorTextFieldValue.text
                                             val sel = editorTextFieldValue.selection
-                                            val toCopy = if (!sel.collapsed) {
-                                                editorTextFieldValue.text.substring(sel.min, sel.max)
+                                            val start = sel.min.coerceIn(0, text.length)
+                                            val end = sel.max.coerceIn(start, text.length)
+                                            val toCopy = if (!sel.collapsed && end > start) {
+                                                text.substring(start, end)
                                             } else {
-                                                editorTextFieldValue.text
+                                                text
                                             }
                                             if (toCopy.isNotEmpty()) {
                                                 clipboardManager.setText(AnnotatedString(toCopy))

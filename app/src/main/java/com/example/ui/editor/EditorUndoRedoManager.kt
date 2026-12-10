@@ -1,5 +1,6 @@
 package com.example.ui.editor
 
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 
 /**
@@ -76,8 +77,8 @@ class EditorUndoRedoManager(
 
     fun undo(current: TextFieldValue): TextFieldValue? {
         if (undoStack.isEmpty()) return null
-        val previous = undoStack.removeLast()
-        pushRedo(current)
+        val previous = clampSelection(undoStack.removeLast())
+        pushRedo(clampSelection(current))
         lastEditKind = EditKind.NONE
         lastEditTimestampMs = 0L
         lastKnownValue = previous
@@ -86,12 +87,23 @@ class EditorUndoRedoManager(
 
     fun redo(current: TextFieldValue): TextFieldValue? {
         if (redoStack.isEmpty()) return null
-        val next = redoStack.removeLast()
-        pushUndo(current)
+        val next = clampSelection(redoStack.removeLast())
+        pushUndo(clampSelection(current))
         lastEditKind = EditKind.NONE
         lastEditTimestampMs = 0L
         lastKnownValue = next
         return next
+    }
+
+    private fun clampSelection(value: TextFieldValue): TextFieldValue {
+        val len = value.text.length
+        val start = value.selection.start.coerceIn(0, len)
+        val end = value.selection.end.coerceIn(0, len)
+        return if (start == value.selection.start && end == value.selection.end) {
+            value
+        } else {
+            value.copy(selection = TextRange(start, end))
+        }
     }
 
     private fun classifyEdit(

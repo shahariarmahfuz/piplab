@@ -54,7 +54,7 @@ object PythonSyntaxHighlighter {
         viewportCharRange: IntRange? = null,
         errorLine: Int? = null,
         errorColor: Color? = null
-    ): AnnotatedString {
+    ): AnnotatedString = try {
         if (code.isEmpty()) return AnnotatedString("")
 
         val keywordStyle = SpanStyle(color = palette.keyword, fontWeight = FontWeight.SemiBold)
@@ -72,9 +72,9 @@ object PythonSyntaxHighlighter {
         // Compute bounded scan window (expanded to whole line boundaries)
         val scanStart = if (viewportCharRange != null) {
             val raw = viewportCharRange.first.coerceIn(0, n)
-            if (raw == 0) 0 else {
+            if (raw <= 0) 0 else {
                 val nl = code.lastIndexOf('\n', startIndex = (raw - 1).coerceAtLeast(0))
-                if (nl < 0) 0 else nl + 1
+                if (nl < 0) 0 else (nl + 1).coerceAtMost(n)
             }
         } else {
             0
@@ -82,8 +82,8 @@ object PythonSyntaxHighlighter {
 
         val scanEnd = if (viewportCharRange != null) {
             val raw = viewportCharRange.last.coerceIn(scanStart, n)
-            val nl = code.indexOf('\n', startIndex = raw)
-            if (nl < 0) n else nl
+            val nl = if (raw < n) code.indexOf('\n', startIndex = raw) else -1
+            if (nl < 0) n else nl.coerceIn(scanStart, n)
         } else {
             n
         }
@@ -233,7 +233,9 @@ object PythonSyntaxHighlighter {
             }
         }
 
-        return builder.toAnnotatedString()
+        builder.toAnnotatedString()
+    } catch (_: Exception) {
+        AnnotatedString(code)
     }
 
     private fun findLineCharRange(code: String, targetLine1Based: Int): IntRange? {

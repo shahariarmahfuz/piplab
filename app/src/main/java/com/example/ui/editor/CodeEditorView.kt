@@ -1,5 +1,6 @@
 package com.example.ui.editor
 
+import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -98,6 +99,7 @@ fun CodeEditorView(
     var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
     var showErrorHintBanner by remember { mutableStateOf(false) }
     var highlightedJumpLine by remember { mutableStateOf<Int?>(null) }
+    var isInternalEdit by remember { mutableStateOf(false) }
 
     // Dismiss error hint automatically if syntax error is fixed
     LaunchedEffect(syntaxDiagnostic) {
@@ -146,10 +148,15 @@ fun CodeEditorView(
     // Handle Jump-to-Line from Smart Error Doctor or Code Outline
     LaunchedEffect(jumpToLineRequest) {
         val req = jumpToLineRequest ?: return@LaunchedEffect
-        val targetLine1Based = req.first.coerceIn(1, lineStarts.size)
+        val targetLine1Based = req.first.coerceIn(1, lineStarts.size.coerceAtLeast(1))
         val lineIdx = targetLine1Based - 1
         val charOffset = lineStarts.getOrElse(lineIdx) { 0 }.coerceIn(0, value.text.length)
-        onValueChange(value.copy(selection = TextRange(charOffset), composition = null))
+        isInternalEdit = true
+        try {
+            onValueChange(value.copy(selection = TextRange(charOffset), composition = null))
+        } finally {
+            isInternalEdit = false
+        }
         highlightedJumpLine = targetLine1Based
         val targetScrollPx = ((lineIdx - 3).coerceAtLeast(0) * lineHeightPx).toInt()
         verticalScrollState.animateScrollTo(targetScrollPx)
@@ -187,7 +194,15 @@ fun CodeEditorView(
         val safeIdx = ((index % findMatches.size) + findMatches.size) % findMatches.size
         currentMatchIdx = safeIdx
         val range = findMatches[safeIdx]
-        onValueChange(value.copy(selection = TextRange(range.first, range.last + 1), composition = null))
+        val len = value.text.length
+        val selStart = range.first.coerceIn(0, len)
+        val selEnd = (range.last + 1).coerceIn(selStart, len)
+        isInternalEdit = true
+        try {
+            onValueChange(value.copy(selection = TextRange(selStart, selEnd), composition = null))
+        } finally {
+            isInternalEdit = false
+        }
     }
 
     Column(
@@ -368,20 +383,25 @@ fun CodeEditorView(
                 if (isTextEdit && value.text.length > 160) {
                     delay(130L)
                 }
-                val startChar = lineStarts.getOrElse(visibleLineWindow.first) { 0 }
+                val startChar = lineStarts.getOrElse(visibleLineWindow.first) { 0 }.coerceIn(0, value.text.length)
                 val endChar = if (visibleLineWindow.last + 1 < lineStarts.size) {
-                    lineStarts[visibleLineWindow.last + 1]
+                    lineStarts[visibleLineWindow.last + 1].coerceIn(startChar, value.text.length)
                 } else {
                     value.text.length
                 }
                 val highlighted = withContext(Dispatchers.Default) {
-                    PythonSyntaxHighlighter.highlight(
-                        code = value.text,
-                        palette = ideColors.syntax,
-                        viewportCharRange = startChar..endChar,
-                        errorLine = syntaxDiagnostic?.line,
-                        errorColor = errorColor
-                    )
+                    runCatching {
+                        PythonSyntaxHighlighter.highlight(
+                            code = value.text,
+                            palette = ideColors.syntax,
+                            viewportCharRange = startChar..endChar,
+                            errorLine = syntaxDiagnostic?.line,
+                            errorColor = errorColor
+                        )
+                    }.getOrElse { err ->
+                        Log.w("PyCraftEditor", "Syntax highlight fallback triggered", err)
+                        AnnotatedString(value.text)
+                    }
                 }
                 cachedHighlighted = highlighted
                 lastHighlightedText = value.text
@@ -416,9 +436,17 @@ fun CodeEditorView(
 
                     lineStarts.forEachIndexed { lineIdx, charOffset ->
                         val lineNum = lineIdx + 1
-                        val topOffsetDp = if (layout != null && charOffset <= layout.layoutInput.text.length) {
-                            val visualLine = layout.getLineForOffset(charOffset)
-                            with(density) { layout.getLineTop(visualLine).toDp() }
+                        val topOffsetDp = if (layout != null &&
+                            layout.lineCount > 0 &&
+                            charOffset in 0..layout.layoutInput.text.length
+                        ) {
+                            runCatching {
+                                val visualLine = layout.getLineForOffset(charOffset)
+                                    .coerceIn(0, layout.lineCount - 1)
+                                with(density) { layout.getLineTop(visualLine).toDp() }
+                            }.getOrElse {
+                                with(density) { (lineIdx * lineHeightPx).toDp() }
+                            }
                         } else {
                             with(density) { (lineIdx * lineHeightPx).toDp() }
                         }
@@ -484,16 +512,20 @@ fun CodeEditorView(
                             val topPadPx = 12.dp.toPx()
 
                             fun drawLineHighlight(lineIdx0: Int, color: androidx.compose.ui.graphics.Color) {
+                                if (layout.lineCount <= 0) return
                                 val offset = lineStarts.getOrNull(lineIdx0) ?: return
-                                if (offset > layout.layoutInput.text.length) return
-                                val visualLine = layout.getLineForOffset(offset)
-                                val top = layout.getLineTop(visualLine) + topPadPx
-                                val bottom = layout.getLineBottom(visualLine) + topPadPx
-                                drawRect(
-                                    color = color,
-                                    topLeft = Offset(0f, top),
-                                    size = Size(size.width, (bottom - top).coerceAtLeast(1f))
-                                )
+                                if (offset !in 0..layout.layoutInput.text.length) return
+                                runCatching {
+                                    val visualLine = layout.getLineForOffset(offset)
+                                        .coerceIn(0, layout.lineCount - 1)
+                                    val top = layout.getLineTop(visualLine) + topPadPx
+                                    val bottom = layout.getLineBottom(visualLine) + topPadPx
+                                    drawRect(
+                                        color = color,
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, (bottom - top).coerceAtLeast(1f))
+                                    )
+                                }
                             }
 
                             drawLineHighlight(activeLineIndex, ideColors.activeLineHighlight)
@@ -510,13 +542,32 @@ fun CodeEditorView(
                     BasicTextField(
                         value = value,
                         onValueChange = { incoming ->
-                            val processed = SmartAutoPairEngine.processImeChange(
-                                previous = value,
-                                current = incoming,
-                                tabSize = settings.tabSize,
-                                autoCloseEnabled = settings.autoClosePairs
-                            )
-                            onValueChange(processed)
+                            if (isInternalEdit) return@BasicTextField
+                            isInternalEdit = true
+                            try {
+                                val processed = try {
+                                    SmartAutoPairEngine.processImeChange(
+                                        previous = value,
+                                        current = incoming,
+                                        tabSize = settings.tabSize,
+                                        autoCloseEnabled = settings.autoClosePairs
+                                    )
+                                } catch (e: Exception) {
+                                    Log.w("PyCraftEditor", "IME helper fallback triggered", e)
+                                    incoming
+                                }
+                                val len = processed.text.length
+                                val safeSelection = TextRange(
+                                    processed.selection.start.coerceIn(0, len),
+                                    processed.selection.end.coerceIn(0, len)
+                                )
+                                onValueChange(
+                                    if (safeSelection == processed.selection) processed
+                                    else processed.copy(selection = safeSelection)
+                                )
+                            } finally {
+                                isInternalEdit = false
+                            }
                         },
                         textStyle = editorTextStyle,
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),

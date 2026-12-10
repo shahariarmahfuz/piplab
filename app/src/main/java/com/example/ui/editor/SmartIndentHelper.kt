@@ -23,57 +23,76 @@ object SmartIndentHelper {
         previous: TextFieldValue,
         current: TextFieldValue,
         tabSize: Int
-    ): TextFieldValue {
+    ): TextFieldValue = try {
         val oldText = previous.text
         val newText = current.text
-        if (newText.length != oldText.length + 1) return current
-        if (!current.selection.collapsed) return current
+        val safeTabSize = tabSize.coerceIn(1, 8)
+        if (newText.length != oldText.length + 1) return clampSelection(current)
+        if (!current.selection.collapsed) return clampSelection(current)
 
         val cursor = current.selection.start
         if (cursor <= 0 || cursor > newText.length || newText[cursor - 1] != '\n') {
-            return current
+            return clampSelection(current)
         }
 
-        // Verify this was a pure single '\n' insertion at cursor - 1
-        val expectedOld = newText.substring(0, cursor - 1) + newText.substring(cursor)
-        if (expectedOld != oldText) return current
+        val newlinePos = cursor - 1
 
-        val lineStart = newText.lastIndexOf('\n', startIndex = (cursor - 2).coerceAtLeast(0))
-            .let { if (it < 0) 0 else it + 1 }
-        val prevLine = newText.substring(lineStart, cursor - 1)
+        // Verify this was a pure single '\n' insertion at newlinePos
+        val matchesOld = oldText.regionMatches(0, newText, 0, newlinePos) &&
+            oldText.regionMatches(newlinePos, newText, cursor, oldText.length - newlinePos)
+        if (!matchesOld) return clampSelection(current)
+
+        // Pressing Enter at index 0 (start of document): previous line is empty -> no extra indent or auto-colon
+        if (newlinePos == 0) {
+            return current.copy(
+                selection = TextRange(cursor.coerceIn(0, newText.length)),
+                composition = null
+            )
+        }
+
+        // Safely find the start of the line strictly BEFORE newlinePos
+        val prevNewlineIdx = newText.lastIndexOf('\n', startIndex = newlinePos - 1)
+        val lineStart = if (prevNewlineIdx < 0) 0 else (prevNewlineIdx + 1).coerceAtMost(newlinePos)
+        val prevLine = newText.substring(lineStart, newlinePos)
 
         val baseIndent = prevLine.takeWhile { it == ' ' || it == '\t' }
         val codeWithoutComment = stripInlineComment(prevLine).trimEnd()
         val trimmedCode = codeWithoutComment.trim()
+        val trailingSlice = if (codeWithoutComment.length <= prevLine.length) {
+            prevLine.substring(codeWithoutComment.length)
+        } else {
+            ""
+        }
 
         val endsWithColon = codeWithoutComment.endsWith(":")
         val shouldAutoInsertColon = !endsWithColon &&
             trimmedCode.isNotEmpty() &&
-            !prevLine.substring(codeWithoutComment.length).contains('#') &&
+            !trailingSlice.contains('#') &&
             hasBalancedDelimiters(trimmedCode) &&
             BLOCK_STARTER_REGEX.matches(trimmedCode)
 
         val extraIndent = if (endsWithColon || shouldAutoInsertColon) {
-            " ".repeat(tabSize)
+            " ".repeat(safeTabSize)
         } else {
             ""
         }
 
         // Gently dedent after standalone return/break/continue/pass/raise if indented
         val finalIndent = if (extraIndent.isEmpty() &&
-            baseIndent.length >= tabSize &&
+            baseIndent.length >= safeTabSize &&
             trimmedCode.split(Regex("\\s+")).firstOrNull() in DEDENT_KEYWORDS &&
             !trimmedCode.endsWith("\\")
         ) {
-            baseIndent.dropLast(tabSize)
+            baseIndent.dropLast(safeTabSize)
         } else {
             baseIndent + extraIndent
         }
 
-        if (!shouldAutoInsertColon && finalIndent.isEmpty()) return current
+        if (!shouldAutoInsertColon && finalIndent.isEmpty()) {
+            return clampSelection(current)
+        }
 
         val colonPrefix = if (shouldAutoInsertColon) ":" else ""
-        val newlinePos = cursor - 1
 
         val updatedText = buildString(newText.length + colonPrefix.length + finalIndent.length) {
             append(newText, 0, newlinePos)
@@ -82,12 +101,15 @@ object SmartIndentHelper {
             append(finalIndent)
             append(newText, cursor, newText.length)
         }
-        val newCursor = newlinePos + colonPrefix.length + 1 + finalIndent.length
-        return current.copy(
+        val newCursor = (newlinePos + colonPrefix.length + 1 + finalIndent.length)
+            .coerceIn(0, updatedText.length)
+        current.copy(
             text = updatedText,
             selection = TextRange(newCursor),
             composition = null
         )
+    } catch (_: Exception) {
+        clampSelection(current)
     }
 
     /**
@@ -99,36 +121,46 @@ object SmartIndentHelper {
         previous: TextFieldValue,
         current: TextFieldValue,
         tabSize: Int
-    ): TextFieldValue? {
+    ): TextFieldValue? = try {
+        val safeTabSize = tabSize.coerceIn(1, 8)
         if (!previous.selection.collapsed || !current.selection.collapsed) return null
         val oldText = previous.text
         val newText = current.text
-        if (newText.length != oldText.length - 1) return null
+        if (oldText.isEmpty() || newText.length != oldText.length - 1) return null
 
         val oldCursor = previous.selection.start
         if (oldCursor <= 1 || oldCursor > oldText.length || current.selection.start != oldCursor - 1) return null
         if (oldText[oldCursor - 1] != ' ') return null
 
-        val lineStart = oldText.lastIndexOf('\n', startIndex = oldCursor - 1)
-            .let { if (it < 0) 0 else it + 1 }
+        val searchFrom = oldCursor - 2
+        val lineStart = if (searchFrom < 0) {
+            0
+        } else {
+            val nl = oldText.lastIndexOf('\n', startIndex = searchFrom)
+            if (nl < 0) 0 else (nl + 1).coerceAtMost(oldCursor)
+        }
+        if (lineStart >= oldCursor) return null
+
         val leadingSlice = oldText.substring(lineStart, oldCursor)
         if (leadingSlice.length <= 1 || !leadingSlice.all { it == ' ' }) return null
 
         // Calculate how many spaces to delete to reach the previous tab stop (e.g. 4 -> 0, 8 -> 4, 6 -> 4)
-        val remainder = leadingSlice.length % tabSize
-        val totalSpacesToDelete = if (remainder == 0) tabSize else remainder
+        val remainder = leadingSlice.length % safeTabSize
+        val totalSpacesToDelete = if (remainder == 0) safeTabSize else remainder
         if (totalSpacesToDelete <= 1) return null
 
-        val deleteStart = (oldCursor - totalSpacesToDelete).coerceAtLeast(lineStart)
+        val deleteStart = (oldCursor - totalSpacesToDelete).coerceIn(lineStart, oldCursor)
         val updated = buildString(oldText.length - (oldCursor - deleteStart)) {
             append(oldText, 0, deleteStart)
             append(oldText, oldCursor, oldText.length)
         }
-        return TextFieldValue(
+        TextFieldValue(
             text = updated,
-            selection = TextRange(deleteStart),
+            selection = TextRange(deleteStart.coerceIn(0, updated.length)),
             composition = null
         )
+    } catch (_: Exception) {
+        null
     }
 
     fun insertAtCursor(
@@ -143,12 +175,23 @@ object SmartIndentHelper {
             append(insertion)
             append(text, end, text.length)
         }
-        val newCursor = start + insertion.length
+        val newCursor = (start + insertion.length).coerceIn(0, updatedText.length)
         return current.copy(
             text = updatedText,
             selection = TextRange(newCursor),
             composition = null
         )
+    }
+
+    private fun clampSelection(value: TextFieldValue): TextFieldValue {
+        val len = value.text.length
+        val start = value.selection.start.coerceIn(0, len)
+        val end = value.selection.end.coerceIn(0, len)
+        return if (start == value.selection.start && end == value.selection.end) {
+            value
+        } else {
+            value.copy(selection = TextRange(start, end))
+        }
     }
 
     private fun hasBalancedDelimiters(line: String): Boolean {
